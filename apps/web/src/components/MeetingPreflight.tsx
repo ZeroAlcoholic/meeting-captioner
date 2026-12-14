@@ -213,7 +213,9 @@ export function MeetingPreflight({
       {unsupported && (
         <p>本機迴路音源（WASAPI）尚未支援此預檢；不能以瀏覽器分享試音代表此路徑已驗證。</p>
       )}
-      <div role="status">
+      {/* Until a check has run there is nothing to report, and five lines of
+          "not checked yet" only push the captions down the screen. */}
+      <div role="status" hidden={result === empty}>
         <p>
           {result.audio} {result.samples > 0 && `· ${result.samples} samples`} {result.level}
         </p>

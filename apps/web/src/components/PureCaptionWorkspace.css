@@ -149,3 +149,50 @@
   border-color: #93c5fd;
   background: #253c59;
 }
+
+/* The setup fields sit in the controls row as if unwrapped. */
+.pure-setup {
+  display: contents;
+}
+
+/*
+ * Meeting in progress: the captions are the screen. Everything that is
+ * locked until the meeting stops (title, provider, source, device) and every
+ * idle-only note is folded away; what stays is one row of live controls and
+ * one line each for session and save status. Alerts are never folded.
+ */
+.pure-workspace[data-running] > header,
+.pure-workspace[data-running] .pure-setup,
+.pure-workspace[data-running] .pure-idle-only {
+  display: none;
+}
+.pure-workspace[data-running] {
+  padding-top: 0.5rem;
+}
+.pure-workspace[data-running] .pure-controls,
+.pure-workspace[data-running] .pure-persistence {
+  margin: 0.35rem 0;
+}
+.pure-workspace[data-running] > [role='status'] {
+  margin: 0.25rem 0;
+  font-size: 0.9rem;
+  color: #b7c1ce;
+}
+.pure-workspace[data-running] .pure-live {
+  /* Fill what the folded controls gave back; the recent text follows below. */
+  min-height: max(200px, calc(100vh - 26rem));
+  margin-top: 0.5rem;
+}
+
+/* Status lines are one line each; default paragraph margins tripled their height. */
+.pure-workspace > [role='status'],
+.pure-workspace > .pure-muted {
+  margin: 0.3rem 0;
+}
+.pure-workspace .pure-persistence {
+  margin: 0.5rem 0 0.75rem;
+}
+/* The save location sits on the status line instead of taking a row of its own. */
+.pure-persistence details:not([open]) {
+  flex-basis: auto;
+}
