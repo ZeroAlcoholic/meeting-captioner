@@ -1,3 +1,4 @@
+import { SUMMARY_BRIEF_TIMEOUT_MS } from '@meeting-audio/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { installServiceFetch } from '../providers/service-fetch.js';
 import {
@@ -243,6 +244,32 @@ describe('two-pass summary', () => {
       expect(result.brief).toBeUndefined();
       expect(onBrief).not.toHaveBeenCalled();
       expect(JSON.parse(fakeFetch.mock.calls[1]![1]!.body as string).brief).toBeUndefined();
+    }
+  });
+
+  it('drops a brief that is slow to arrive and starts the report', async () => {
+    vi.useFakeTimers();
+    try {
+      const fakeFetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+        String(input).endsWith('/summarize/brief')
+          ? new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () =>
+                reject(new DOMException('aborted', 'AbortError')),
+              );
+            })
+          : Promise.resolve(reply(200, summaryBody)),
+      );
+      installServiceFetch(fakeFetch as unknown as typeof fetch);
+      const pending = summarizeMeetingInTwoPasses({ transcript: '[00:01] Hello' });
+      await vi.advanceTimersByTimeAsync(SUMMARY_BRIEF_TIMEOUT_MS - 1);
+      expect(fakeFetch).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      const result = await pending;
+      expect(result.summary).toBe('【會議概要】…');
+      expect(result.brief).toBeUndefined();
+      expect(fakeFetch).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
     }
   });
 

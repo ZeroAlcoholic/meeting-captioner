@@ -420,6 +420,32 @@ describe('POST /summarize', () => {
     expect(summaryBody.systemInstruction.parts[0].text).toContain('只寫逐字稿中實際出現的內容');
   });
 
+  it('keeps the report available after the brief route used up its own rate limit', async () => {
+    mockConfig.GEMINI_API_KEY = 'gm-secret-key';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({
+          candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '內容' }] } }],
+        }),
+      })),
+    );
+    const app = await makeApp();
+    const post = (url: string) =>
+      app.inject({
+        method: 'POST',
+        url,
+        remoteAddress: '10.9.8.7',
+        payload: { transcript: '[00:01] Hello' },
+      });
+    for (let i = 0; i < 20; i++) expect((await post('/summarize/brief')).statusCode).toBe(200);
+    expect((await post('/summarize/brief')).statusCode).toBe(429);
+    expect((await post('/summarize')).statusCode).toBe(200);
+  });
+
   it('refuses a brief that was cut off, and an over-long brief in a summary request', async () => {
     mockConfig.GEMINI_API_KEY = 'gm-secret-key';
     vi.stubGlobal(

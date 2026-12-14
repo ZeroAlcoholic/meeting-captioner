@@ -51,16 +51,21 @@ interface SummaryPrompt {
 
 const summarizeRateState = new Map<string, number[]>();
 
-function isRateLimited(ip: string, nowMs = Date.now()): boolean {
+/**
+ * One budget per route and caller. A shared one would let the brief pass spend
+ * the report's allowance, so a summary could be refused after its brief showed.
+ */
+function isRateLimited(route: string, ip: string, nowMs = Date.now()): boolean {
   const limit = 20;
+  const key = `${route} ${ip}`;
   const windowStart = nowMs - 60_000;
-  const hits = (summarizeRateState.get(ip) ?? []).filter((t) => t > windowStart);
+  const hits = (summarizeRateState.get(key) ?? []).filter((t) => t > windowStart);
   if (hits.length >= limit) {
-    summarizeRateState.set(ip, hits);
+    summarizeRateState.set(key, hits);
     return true;
   }
   hits.push(nowMs);
-  summarizeRateState.set(ip, hits);
+  summarizeRateState.set(key, hits);
   return false;
 }
 
@@ -306,12 +311,16 @@ async function runProviderAttempts(
 }
 
 /** Shared front door of both routes: no-store, provider configured, rate limit. */
-function refuseEarly(req: FastifyRequest, reply: FastifyReply): FastifyReply | null {
+function refuseEarly(
+  route: 'summary' | 'brief',
+  req: FastifyRequest,
+  reply: FastifyReply,
+): FastifyReply | null {
   reply.header('Cache-Control', 'no-store');
   if (!config.GEMINI_API_KEY && !hasAnyOpenAIKey()) {
     return reply.status(503).send({ error: 'No summary AI provider configured on server' });
   }
-  if (isRateLimited(req.ip)) {
+  if (isRateLimited(route, req.ip)) {
     return reply
       .header('Retry-After', '60')
       .status(429)
@@ -327,7 +336,7 @@ function sendFailure(reply: FastifyReply, failure: ProviderAttemptFailure): Fast
 
 export async function registerSummarize(app: FastifyInstance): Promise<void> {
   app.post('/summarize', async (req: FastifyRequest, reply: FastifyReply) => {
-    const refused = refuseEarly(req, reply);
+    const refused = refuseEarly('summary', req, reply);
     if (refused) return refused;
     const parsed = SummarizeBodySchema.safeParse(req.body ?? {});
     if (!parsed.success) {
@@ -348,7 +357,7 @@ export async function registerSummarize(app: FastifyInstance): Promise<void> {
   // The occasion in a few sentences. Quick to produce, so the caller can show
   // it at once and hand it back to /summarize to shape the full report.
   app.post('/summarize/brief', async (req: FastifyRequest, reply: FastifyReply) => {
-    const refused = refuseEarly(req, reply);
+    const refused = refuseEarly('brief', req, reply);
     if (refused) return refused;
     const parsed = BriefBodySchema.safeParse(req.body ?? {});
     if (!parsed.success) {

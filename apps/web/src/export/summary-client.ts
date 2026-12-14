@@ -1,6 +1,7 @@
 import {
   GEMINI_SUMMARY_MODEL,
   OPENAI_SUMMARY_MODEL,
+  SUMMARY_BRIEF_TIMEOUT_MS,
   SUMMARY_MAX_TRANSCRIPT_CHARS,
 } from '@meeting-audio/contracts';
 import { ONLINE_SERVICE_URL } from '../config.js';
@@ -220,6 +221,13 @@ export async function requestMeetingBrief(options: {
 }): Promise<string | null> {
   const text = options.transcript.trim();
   if (!text) return null;
+  // The caller's wait is capped here, whatever the service does behind it: a
+  // slow brief must not hold the report back.
+  const wait = new AbortController();
+  const stopWaiting = (): void => wait.abort();
+  const timer = setTimeout(stopWaiting, SUMMARY_BRIEF_TIMEOUT_MS);
+  options.signal?.addEventListener('abort', stopWaiting, { once: true });
+  if (options.signal?.aborted) stopWaiting();
   try {
     const res = await serviceFetch(`${ONLINE_SERVICE_URL}/summarize/brief`, {
       method: 'POST',
@@ -228,7 +236,7 @@ export async function requestMeetingBrief(options: {
         transcript: boundSummaryTranscript(text),
         ...(options.preferredProvider ? { preferredProvider: options.preferredProvider } : {}),
       }),
-      ...(options.signal ? { signal: options.signal } : {}),
+      signal: wait.signal,
     });
     if (!res.ok) return null;
     const data = (await res.json()) as { brief?: unknown };
@@ -237,6 +245,9 @@ export async function requestMeetingBrief(options: {
   } catch (error) {
     if (options.signal?.aborted) throw error;
     return null;
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener('abort', stopWaiting);
   }
 }
 

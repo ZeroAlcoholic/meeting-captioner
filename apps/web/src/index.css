@@ -225,6 +225,19 @@ body {
   color: #e2e8f0;
 }
 
+/*
+ * After the meeting, with a summary on screen, the shell scrolls instead of
+ * squeezing the caption board until its text is cut in half. Only then: while
+ * a meeting runs there is no summary, and the board keeps its bounded layout.
+ */
+.app-shell:has(.post-meeting-summary) {
+  overflow-y: auto;
+}
+.app-shell:has(.post-meeting-summary) > :last-child {
+  flex: 0 0 auto;
+  min-height: 60vh;
+}
+
 .post-meeting-brief .post-meeting-meta {
   margin-left: 0.6rem;
 }
