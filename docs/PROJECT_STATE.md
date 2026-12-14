@@ -11,6 +11,8 @@
 - **電腦版純字幕畫面收合**：使用者回報設定遮住逐字稿。舊截圖（1280×720）顯示字幕區被推到畫面 75% 以下。改為：(1) 開會前檢查在尚未試音時只留一行，不再顯示五行「尚未檢查」；(2) 開會中（`data-running`）收起標題、會議名稱／雲端轉寫／音源／收音環境／麥克風選單、費用說明、「重試保存／結案」與保存位置，只留停止、全螢幕、音量與兩行狀態；警示訊息不收合；(3) 待機時收緊狀態列留白，收合的「資料備份」只佔一行。截圖量測（1366×768）：待機時字幕區起點由 500 px 上移到 419 px；套用開會中樣式的預覽為 268 px。開會中的數字是在待機頁面套用 `data-running` 取得，沒有用真實會議驗證。
 - **兩段式摘要（忠實呈現會議）**：使用者指出會議型態每次不同（例如國外研討會純聽），固定三段格式與由程式判定類型都不可行。改為兩次呼叫：`POST /summarize/brief` 先用三到五句自由文字寫出「會議速寫」（什麼場合、主題、情境、該帶走什麼），約 3 秒回來並立刻顯示；`POST /summarize` 再帶著速寫產生完整報告，報告結構由模型依會議性質決定。程式只傳遞文字，不判讀類型。提示詞改為忠實原則優先：只寫逐字稿有的內容、不替人名與部門配對、語意不明處標示、不適用的段落不硬套。速寫失敗、被截斷或過長時不使用，摘要照常產生。實測（真實服務、真實 Gemini）：研討會逐字稿產出論點／數據／問答，沒有待辦；決策會議產出決議／待辦／未定案議題。
 - **部署改為自動**：Pages 來源由 `gh-pages` 分支改為 GitHub Actions，`github-pages` 環境加入 `main`。退回方式見 `docs/RUNBOOK.md`；修正前的版本標在 tag `rollback/2026-12-14-before-summary-fix`。
+- **上線結果（2026-12-14）**：commit `139f103`（摘要）與 `fab124e`（畫面）已推送 `main`；workflow「Deploy Mobile Caption Site」首次 build 與 deploy 都成功。線上手機頁主程式為 `assets/mobile-D8RLofIc.js`，與本機建置同名，內含串流摘要、`/summarize/brief` 與取消按鈕。
+- **每日啟動入口修復**：`start-service.cmd` 自專案資料夾由 `C:\Develop\meeting_audio` 搬到 `D:\Python\meeting_audio` 後一直啟動失敗（`Saved service origin belongs to an unrecognized workspace`）：`.cache/meeting-service/runtime.json` 仍是舊路徑的工作區識別。舊資料夾已不存在，所以把該檔改名保留為 `runtime.json.from-C-Develop-20261103.bak`（未刪除）後重新啟動；服務仍使用同一個網址 `http://127.0.0.1:43871`，並以新建置實測 `/summarize/brief` 與 `/summarize` 都回 200。驗證後已停止服務。
 - **驗證**：真實服務端到端（30 分鐘逐字稿、真實 Gemini）舊期限 `SUMMARY_TIMEOUT_MS=10000` → 504（10.0 秒）；新預設 → 200（34.7 秒，`gemini-3.8-flash`）。單元測試 contracts 56／online 221（另 4 項略過）／web 1012 全過，新增的期限測試在還原舊期限時會失敗。重跑方式：在 `packages/contracts`、`services/online`、`apps/web` 各自執行 `vitest run`。
 
 2026-11-27 雲端雙版本會後一鍵逐字稿下載、商務精準摘要與文字模型最新化（Desktop Online + Mobile Web）：

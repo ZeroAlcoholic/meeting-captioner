@@ -68,6 +68,7 @@ Windows／Node 22+ 的日常入口為 `pnpm service:start`（或根目錄
 - `node scripts/service.mjs start --port=43872`／`--port=0` 僅供首次選埠；已有固定網址時，
   不同的明確參數會報 `Origin migration required`，不實際變更。已運行時仍重用既有實例。
   不要刪除／重寫 `runtime.json` 來強迫換埠；損壞檔案會保留並拒絕啟動。
+- 專案資料夾搬移後啟動失敗並顯示 `Saved service origin belongs to an unrecognized workspace`：`runtime.json` 記的是舊路徑的工作區。確認舊資料夾已不存在、沒有其他服務在跑之後，把 `.cache/meeting-service/runtime.json` 改名保留（不要刪），再 `pnpm service:start`；服務會沿用 43871 埠。
 - 待存救援優先恢復原網址，以原 Chrome profile 開啟並讓既有 outbox 重送，取得 ACK、
   待存歸零並核對全文後才視為完成。新埠、`localhost` 別名、另一個 Chrome profile
   看不到原 IndexedDB，不代表沒有待存資料；無法恢復原網址時應記為「待救援未知」。
