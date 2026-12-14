@@ -47,6 +47,8 @@ pnpm -F web exec vitest run src/mobile
 
 ## 更新線上網站
 
+> 2026-12-14 起改為自動部署：推送 `main` 即由 GitHub Actions 發佈，下面的手動步驟只在需要退回舊做法時使用。詳見 `docs/RUNBOOK.md` 的手機頁段落。
+
 1. `pnpm -F web build:mobile`
 2. 把 `apps/web/dist-mobile/` 的內容加上空的 `.nojekyll`，做成 `gh-pages` 分支的新提交。這次的做法：複製到暫存資料夾 `git init -b gh-pages` 提交，再 `git fetch <暫存路徑> +gh-pages:gh-pages` 帶回本 repo。
 3. `git push origin gh-pages` —— **必須由使用者執行**。使用者全域設定 `~/.claude/settings.json` 禁止代理執行 `git push`、`curl`、`rm`，不要嘗試繞過。

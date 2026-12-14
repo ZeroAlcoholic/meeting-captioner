@@ -119,6 +119,7 @@ Set these in your shell profile (`~/.bashrc`, `~/.zshrc`, `~/.profile`) or via W
 | `ONLINE_PORT`                | no                    | `8787`                  | Fastify bind port.                                 |
 | `ONLINE_CORS_ORIGIN`         | no                    | `http://localhost:5173` | CORS allow-list (single origin).                   |
 | `OPENAI_TIMEOUT_MS`          | no                    | `10000`                 | Hard ceiling on upstream `client_secrets` call.    |
+| `SUMMARY_TIMEOUT_MS`         | no                    | `180000`                | Deadline for one post-meeting summary generation.  |
 | `SESSION_RATE_LIMIT_PER_MIN` | no                    | `30`                    | Token-bucket cap on `POST /session` per remote IP. |
 | `SESSION_RENEW_MS`           | no                    | `1500000`               | Browser session lifetime before renewal (25 min).  |
 

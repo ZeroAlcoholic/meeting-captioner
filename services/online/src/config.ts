@@ -1,3 +1,4 @@
+import { SUMMARY_UPSTREAM_TIMEOUT_MS } from '@meeting-audio/contracts';
 import { z } from 'zod';
 
 // ── Configuration policy ───────────────────────────────────────────────────
@@ -69,6 +70,11 @@ const ConfigSchema = z.object({
   // Hard cap on the upstream OpenAI client_secrets fetch. Above this we 504 the caller
   // rather than letting the browser hang on a stalled WebRTC bring-up.
   OPENAI_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
+  // Deadline for one post-meeting summary generation. Separate from
+  // OPENAI_TIMEOUT_MS on purpose: a summary is a full generation over the whole
+  // meeting and runs for tens of seconds, so the credential-mint deadline would
+  // abort every real summary.
+  SUMMARY_TIMEOUT_MS: z.coerce.number().int().positive().default(SUMMARY_UPSTREAM_TIMEOUT_MS),
   // Token-bucket cap on POST /session per remote IP. Single-process only;
   // a multi-instance deployment must front this with a shared store.
   SESSION_RATE_LIMIT_PER_MIN: z.coerce.number().int().positive().default(30),

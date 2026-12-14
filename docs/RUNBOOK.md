@@ -43,7 +43,11 @@ API 診斷的 POST 必須使用 JSON，例如 `Invoke-RestMethod -Method Post -C
 ## 手機網頁版（2026-11-10）
 
 - 開發：`pnpm -F web dev:mobile`；建置：`pnpm -F web build:mobile`，產物在 `apps/web/dist-mobile/`（純靜態，可放任何 HTTPS 靜態主機）。
-- 發佈到 GitHub Pages：把 `dist-mobile/` 內容（加一個空的 `.nojekyll`）推到本 repo 的 `gh-pages` 分支，於 Settings → Pages 選 `gh-pages` 分支根目錄。網址為 `https://zeroalcoholic.github.io/meeting-captioner/`。
+- 發佈到 GitHub Pages（2026-12-14 起自動）：推送 `main` 且變更涉及 `apps/web/**` 或 `packages/contracts/**` 時，workflow「Deploy Mobile Caption Site」會建置並部署。Pages 來源設定為「GitHub Actions」，`github-pages` 環境允許 `main`。網址為 `https://zeroalcoholic.github.io/meeting-captioner/`。不需要再手動推 `gh-pages`。
+- 手機頁退回上一版（兩種，擇一）：
+  - 退回程式：`git revert <有問題的 commit>` 後推送 `main`，workflow 會自動重新部署。這次修正前的版本標在 tag `rollback/2026-12-14-before-summary-fix`。
+  - 只退回網站：GitHub → Settings → Pages，把來源改回「Deploy from a branch」→ `gh-pages`／根目錄。該分支保留 2026-11-28 手動發佈的成品，沒有再更新。
+- 桌面版退回：`pnpm service:stop` → `git checkout rollback/2026-12-14-before-summary-fix`（或 revert 後留在 `main`）→ `pnpm service:start`。服務每次啟動都從目前的原始碼重新建置，會議資料庫不受影響。
 - 使用：手機開網址 → 貼上 Gemini（或 OpenAI）金鑰 → 儲存後自動測試 → 開始。可「加入主畫面」。麥克風需要 HTTPS。
 - 限制：只支援麥克風；螢幕關閉或切到背景時瀏覽器會停止收音；字幕不存檔，關閉分頁即清除；有 IP 白名單的 OpenAI 金鑰在行動網路會被拒絕。
 
@@ -452,6 +456,7 @@ trigger a switch. `/healthz` reports the active slot as
 system env only — a terminal/service started before `setx` will not see a
 newly added key; restart it from a fresh shell.
 | 504 | Upstream took longer than `OPENAI_TIMEOUT_MS` | Check OpenAI status page; raise env if needed |
+| 504 on `/summarize` | One summary generation took longer than `SUMMARY_TIMEOUT_MS` (default 180 s; measured 11–62 s for 10–120 min meetings) | Press the summary button again; raise `SUMMARY_TIMEOUT_MS` only if it repeats |
 | Upstream 4xx/5xx | Forwarded with **sanitized** message — full body logged server-side only | `pino` log shows raw upstream body |
 
 ### Session renewal

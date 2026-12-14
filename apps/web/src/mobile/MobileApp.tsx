@@ -17,9 +17,10 @@ import { captionStore, useCaptionStore } from '../store/use-caption-store.js';
 import type { CaptionSegment, CaptionTranslation } from '../store/caption-store.js';
 import {
   buildSummaryTranscript,
-  requestMeetingSummary,
+  summarizeMeetingInTwoPasses,
   type SummaryResult,
 } from '../export/summary-client.js';
+import { useSummaryRun } from '../export/use-summary-run.js';
 import { deviceBrokerFetch } from './device-broker.js';
 import {
   getDeviceKeys,
@@ -598,9 +599,12 @@ export function MobileApp() {
   const [notice, setNotice] = useState<string | null>(null);
   const [fatalError, setFatalError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
-  const [summarizing, setSummarizing] = useState(false);
+  const summaryRun = useSummaryRun();
+  const summarizing = summaryRun.running;
   const [summaryResult, setSummaryResult] = useState<SummaryResult | null>(null);
   const [summaryOpen, setSummaryOpen] = useState(false);
+  // The quick first pass, shown while the full report is still being written.
+  const [pendingBrief, setPendingBrief] = useState<string | null>(null);
   // Monotonic start token: pressing Stop mid-startup cancels any pending
   // fallback provider attempt so Stop never revives capture.
   const startRunRef = useRef(0);
@@ -693,6 +697,8 @@ export function MobileApp() {
   }, []);
 
   const start = async (preferredOverride?: DeviceKeyProvider) => {
+    // A new meeting makes a summary of the previous text stale: stop paying for it.
+    summaryRun.cancel();
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       setFatalError('network');
       return;
@@ -808,24 +814,34 @@ export function MobileApp() {
       state.sessionStartMs,
     );
     if (!transcript) return;
-    setSummarizing(true);
-    setNotice('正在生成精準摘要…');
+    setNotice('正在生成精準摘要，通常一分鐘內完成；請保持此畫面開啟');
+    setPendingBrief(null);
     try {
-      const result = await requestMeetingSummary({
-        transcript,
-        preferredProvider: provider,
-      });
+      const result = await summaryRun.start((signal) =>
+        summarizeMeetingInTwoPasses({
+          transcript,
+          preferredProvider: provider,
+          signal,
+          onBrief: setPendingBrief,
+        }),
+      );
+      if (result === 'cancelled') {
+        setNotice('已取消摘要');
+        return;
+      }
       setSummaryResult(result);
       setSummaryOpen(true);
       setNotice(
-        result.fallbackUsed
-          ? `已自動改由 ${result.provider === 'gemini' ? 'Gemini' : 'OpenAI'} 完成摘要`
-          : '已產生會議精準摘要',
+        result.truncated
+          ? '模型在結尾前停止，摘要不完整，建議再產生一次'
+          : result.fallbackUsed
+            ? `已自動改由 ${result.provider === 'gemini' ? 'Gemini' : 'OpenAI'} 完成摘要`
+            : '已產生會議精準摘要',
       );
     } catch (err) {
       setNotice(err instanceof Error ? err.message : '摘要生成失敗，請稍後再試。');
     } finally {
-      setSummarizing(false);
+      setPendingBrief(null);
     }
   };
   const copySummary = async () => {
@@ -850,6 +866,8 @@ export function MobileApp() {
   };
   const clear = () => {
     if (window.confirm('清除目前畫面上的字幕？此動作無法復原。')) {
+      // Otherwise the pending summary of the cleared text would reappear.
+      summaryRun.cancel();
       captionStore.getState().clear();
       setSummaryResult(null);
       setSummaryOpen(false);
@@ -916,6 +934,20 @@ export function MobileApp() {
 
       {hasAnyKey && !onboarding ? (
         <>
+          {summarizing && pendingBrief && (
+            <section
+              className="m-summary-card"
+              aria-label="會議速寫"
+              aria-live="polite"
+              data-testid="m-summary-brief"
+            >
+              <header className="m-summary-head">
+                <strong>會議速寫</strong>
+                <span>完整摘要產生中…</span>
+              </header>
+              <p className="m-summary-brief">{pendingBrief}</p>
+            </section>
+          )}
           {!running && hasText && summaryResult && summaryOpen && (
             <section
               className="m-summary-card"
@@ -1013,8 +1045,22 @@ export function MobileApp() {
                 }}
                 data-testid="m-summarize"
               >
-                {summarizing ? '摘要中…' : summaryResult ? '✦ 摘要' : '✦ 精準摘要'}
+                {summarizing
+                  ? `摘要中 ${summaryRun.elapsedSec} 秒…`
+                  : summaryResult
+                    ? '✦ 摘要'
+                    : '✦ 精準摘要'}
               </button>
+              {summarizing && (
+                <button
+                  type="button"
+                  className="m-quiet"
+                  onClick={summaryRun.cancel}
+                  data-testid="m-cancel-summary"
+                >
+                  取消摘要
+                </button>
+              )}
               {canShare && (
                 <button type="button" onClick={() => void share()}>
                   分享

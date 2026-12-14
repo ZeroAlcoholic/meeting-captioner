@@ -38,6 +38,15 @@ function upstreamJson(status: number, body: unknown, headers: Record<string, str
   return new Response(JSON.stringify(body), { status, headers });
 }
 
+/** A streamed provider answer: one server-sent event per payload, CRLF-framed like Gemini's. */
+function upstreamStream(...payloads: unknown[]) {
+  return new Response(payloads.map((p) => `data: ${JSON.stringify(p)}\r\n\r\n`).join(''), {
+    status: 200,
+    headers: { 'Content-Type': 'text/event-stream' },
+  });
+}
+const geminiDone = { candidates: [{ content: { parts: [{ text: '' }] }, finishReason: 'STOP' }] };
+
 describe('device keys', () => {
   it('persists, trims, removes, and never displays more than the tail', () => {
     expect(getDeviceKeys()).toEqual({});
@@ -239,15 +248,11 @@ describe('device broker', () => {
     upstream
       .mockResolvedValueOnce(upstreamJson(401, { error: 'ip_not_authorized' }))
       .mockResolvedValueOnce(
-        upstreamJson(200, {
-          candidates: [
-            {
-              content: {
-                parts: [{ text: '【一、核心結論與重點】\n- [00:10] 理賠自動化上線。' }],
-              },
-            },
-          ],
-        }),
+        upstreamStream(
+          { candidates: [{ content: { parts: [{ text: '【一、核心結論與重點】\n' }] } }] },
+          { candidates: [{ content: { parts: [{ text: '- [00:10] 理賠自動化上線。' }] } }] },
+          geminiDone,
+        ),
       );
 
     const res = await deviceBrokerFetch('/summarize', {
@@ -268,16 +273,300 @@ describe('device broker', () => {
     expect(upstream).toHaveBeenCalledTimes(2);
     const [openaiUrl, openaiInit] = upstream.mock.calls[0]!;
     expect(openaiUrl).toBe('https://api.openai.com/v1/chat/completions');
-    expect(JSON.parse(openaiInit.body).model).toBe('gpt-5.4-mini');
+    expect(JSON.parse(openaiInit.body)).toMatchObject({ model: 'gpt-5.4-mini', stream: true });
     const [geminiUrl, geminiInit] = upstream.mock.calls[1]!;
     expect(geminiUrl).toBe(
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent',
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse',
     );
     expect(geminiUrl).not.toContain(GEMINI_KEY);
     expect(geminiInit.headers['x-goog-api-key']).toBe(GEMINI_KEY);
     expect(JSON.parse(geminiInit.body).generationConfig).toEqual({
       thinkingConfig: { thinkingLevel: 'low' },
     });
+  });
+
+  it('lets a summary run well past the credential deadline, then gives up at its own', async () => {
+    vi.useFakeTimers();
+    setDeviceKey('gemini', GEMINI_KEY);
+    upstream.mockImplementationOnce(
+      () =>
+        new Promise((resolve) =>
+          setTimeout(
+            () =>
+              resolve(
+                upstreamStream(
+                  { candidates: [{ content: { parts: [{ text: '結論' }] } }] },
+                  geminiDone,
+                ),
+              ),
+            60_000,
+          ),
+        ),
+    );
+    const slow = deviceBrokerFetch('/summarize', {
+      method: 'POST',
+      body: JSON.stringify({ transcript: '[00:10] Hello.' }),
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect((await slow).status).toBe(200);
+
+    let aborted = false;
+    upstream.mockImplementationOnce(
+      (_url: string, init: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          init.signal!.addEventListener('abort', () => {
+            aborted = true;
+            reject(new DOMException('aborted', 'AbortError'));
+          });
+        }),
+    );
+    const stalled = deviceBrokerFetch('/summarize', {
+      method: 'POST',
+      body: JSON.stringify({ transcript: '[00:10] Hello.' }),
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(170_000);
+    expect((await stalled).status).toBe(504);
+    expect(aborted).toBe(true);
+  });
+
+  it('reports the last attempt, not a stale earlier one, when a 200 carries no summary', async () => {
+    setDeviceKey('openai', OPENAI_KEY);
+    setDeviceKey('gemini', GEMINI_KEY);
+    upstream
+      .mockResolvedValueOnce(upstreamJson(401, { error: 'ip_not_authorized' }))
+      .mockResolvedValueOnce(upstreamStream({ promptFeedback: { blockReason: 'SAFETY' } }));
+    const res = await deviceBrokerFetch('/summarize', {
+      method: 'POST',
+      body: JSON.stringify({ transcript: '[00:10] Hello.', preferredProvider: 'openai' }),
+    });
+    expect(res.status).toBe(502);
+    expect((await res.json()).error).toContain('blocked_SAFETY');
+  });
+
+  it('tries the other provider when the first is unreachable, and still honours a caller abort', async () => {
+    setDeviceKey('openai', OPENAI_KEY);
+    setDeviceKey('gemini', GEMINI_KEY);
+    upstream
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(
+        upstreamStream(
+          { choices: [{ delta: { role: 'assistant', content: '結' } }] },
+          { choices: [{ delta: { content: '論' } }] },
+          { choices: [{ delta: {}, finish_reason: 'stop' }] },
+        ),
+      );
+    const res = await deviceBrokerFetch('/summarize', {
+      method: 'POST',
+      body: JSON.stringify({ transcript: '[00:10] Hello.' }),
+    });
+    expect(res.status).toBe(200);
+    expect((await res.json()).provider).toBe('openai');
+
+    upstream.mockReset();
+    upstream.mockImplementation(
+      (_url: string, init: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          init.signal!.addEventListener('abort', () =>
+            reject(new DOMException('aborted', 'AbortError')),
+          );
+        }),
+    );
+    const controller = new AbortController();
+    const pending = deviceBrokerFetch('/summarize', {
+      method: 'POST',
+      body: JSON.stringify({ transcript: '[00:10] Hello.' }),
+      signal: controller.signal,
+    });
+    controller.abort();
+    await expect(pending).rejects.toThrow();
+    expect(upstream).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the deadline and the caller abort in force while the answer is still arriving', async () => {
+    vi.useFakeTimers();
+    setDeviceKey('gemini', GEMINI_KEY);
+    // Headers arrive at once; the body then stalls until the request is aborted.
+    const stalledBody = (_url: string, init: RequestInit) =>
+      Promise.resolve(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('data: {"candidates":[]}\r\n\r\n'));
+              init.signal!.addEventListener('abort', () =>
+                controller.error(new DOMException('aborted', 'AbortError')),
+              );
+            },
+          }),
+          { status: 200 },
+        ),
+      );
+    upstream.mockImplementationOnce(stalledBody);
+    const stalled = deviceBrokerFetch('/summarize', {
+      method: 'POST',
+      body: JSON.stringify({ transcript: '[00:10] Hello.' }),
+    });
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect((await stalled).status).toBe(504);
+
+    upstream.mockImplementationOnce(stalledBody);
+    const controller = new AbortController();
+    const cancelled = deviceBrokerFetch('/summarize', {
+      method: 'POST',
+      body: JSON.stringify({ transcript: '[00:10] Hello.' }),
+      signal: controller.signal,
+    });
+    const rejected = expect(cancelled).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(1_000);
+    controller.abort();
+    await rejected;
+  });
+
+  it('shows a cut-off answer only when no provider can give a complete one', async () => {
+    const cutOff = () =>
+      upstreamStream({ candidates: [{ content: { parts: [{ text: '【一、核心結論' }] } }] });
+    const body = JSON.stringify({ transcript: '[00:10] Hello.' });
+    setDeviceKey('gemini', GEMINI_KEY);
+    upstream.mockResolvedValueOnce(cutOff());
+    const only = await deviceBrokerFetch('/summarize', { method: 'POST', body });
+    expect(only.status).toBe(200);
+    expect(await only.json()).toMatchObject({ summary: '【一、核心結論', truncated: true });
+
+    setDeviceKey('openai', OPENAI_KEY);
+    upstream
+      .mockResolvedValueOnce(cutOff())
+      .mockResolvedValueOnce(
+        upstreamStream(
+          { choices: [{ delta: { content: '完整結論' } }] },
+          { choices: [{ delta: {}, finish_reason: 'stop' }] },
+        ),
+      );
+    const better = await deviceBrokerFetch('/summarize', { method: 'POST', body });
+    expect(await better.json()).toEqual({
+      summary: '完整結論',
+      provider: 'openai',
+      model: 'gpt-5.4-mini',
+      fallbackUsed: true,
+    });
+
+    upstream
+      .mockResolvedValueOnce(cutOff())
+      .mockResolvedValueOnce(upstreamJson(401, { error: 'ip_not_authorized' }));
+    const lastResort = await deviceBrokerFetch('/summarize', { method: 'POST', body });
+    expect(await lastResort.json()).toMatchObject({
+      summary: '【一、核心結論',
+      provider: 'gemini',
+      fallbackUsed: false,
+      truncated: true,
+    });
+  });
+
+  it('resends an OpenAI summary single-shot when the account may not stream', async () => {
+    setDeviceKey('openai', OPENAI_KEY);
+    upstream
+      .mockResolvedValueOnce(upstreamJson(400, { error: { param: 'stream' } }))
+      .mockResolvedValueOnce(
+        upstreamJson(200, { choices: [{ finish_reason: 'stop', message: { content: '結論' } }] }),
+      );
+    const res = await deviceBrokerFetch('/summarize', {
+      method: 'POST',
+      body: JSON.stringify({ transcript: '[00:10] Hello.', preferredProvider: 'openai' }),
+    });
+    expect(res.status).toBe(200);
+    expect((await res.json()).summary).toBe('結論');
+    expect(JSON.parse(upstream.mock.calls[0]![1].body).stream).toBe(true);
+    expect(JSON.parse(upstream.mock.calls[1]![1].body).stream).toBeUndefined();
+
+    // A request that is refused both ways is reported, not retried forever.
+    upstream.mockReset();
+    upstream.mockImplementation(async () => upstreamJson(400, {}));
+    const refused = await deviceBrokerFetch('/summarize', {
+      method: 'POST',
+      body: JSON.stringify({ transcript: '[00:10] Hello.', preferredProvider: 'openai' }),
+    });
+    expect(refused.status).toBe(400);
+    expect(upstream).toHaveBeenCalledTimes(2);
+  });
+
+  it('spends one time budget across both providers', async () => {
+    vi.useFakeTimers();
+    setDeviceKey('gemini', GEMINI_KEY);
+    setDeviceKey('openai', OPENAI_KEY);
+    upstream.mockImplementation(
+      (_url: string, init: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          init.signal!.addEventListener('abort', () =>
+            reject(new DOMException('aborted', 'AbortError')),
+          );
+        }),
+    );
+    let settled = false;
+    const pending = deviceBrokerFetch('/summarize', {
+      method: 'POST',
+      body: JSON.stringify({ transcript: '[00:10] Hello.' }),
+    }).then((res) => {
+      settled = true;
+      return res;
+    });
+    await vi.advanceTimersByTimeAsync(239_000);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect((await pending).status).toBe(504);
+    expect(upstream).toHaveBeenCalledTimes(2);
+  });
+
+  it('writes a brief with its own instructions and passes it into the report', async () => {
+    setDeviceKey('gemini', GEMINI_KEY);
+    upstream
+      .mockResolvedValueOnce(
+        upstreamStream(
+          { candidates: [{ content: { parts: [{ text: '這是一場對外研討會。' }] } }] },
+          geminiDone,
+        ),
+      )
+      .mockResolvedValueOnce(
+        upstreamStream(
+          { candidates: [{ content: { parts: [{ text: '【會議概要】…' }] } }] },
+          geminiDone,
+        ),
+      )
+      .mockResolvedValueOnce(
+        upstreamStream({ candidates: [{ content: { parts: [{ text: '這是' }] } }] }),
+      );
+    const brief = await deviceBrokerFetch('/summarize/brief', {
+      method: 'POST',
+      body: JSON.stringify({ transcript: '[00:10] Hello.' }),
+    });
+    expect(await brief.json()).toEqual({ brief: '這是一場對外研討會。', provider: 'gemini' });
+    expect(JSON.parse(upstream.mock.calls[0]![1].body).systemInstruction.parts[0].text).toContain(
+      '會議速寫',
+    );
+
+    await deviceBrokerFetch('/summarize', {
+      method: 'POST',
+      body: JSON.stringify({ transcript: '[00:10] Hello.', brief: '這是一場對外研討會。' }),
+    });
+    expect(JSON.parse(upstream.mock.calls[1]![1].body).contents[0].parts[0].text).toContain(
+      '這是一場對外研討會。',
+    );
+
+    // A brief that was cut off would steer the report wrongly: none is better.
+    const cutOff = await deviceBrokerFetch('/summarize/brief', {
+      method: 'POST',
+      body: JSON.stringify({ transcript: '[00:10] Hello.' }),
+    });
+    expect(cutOff.status).toBe(502);
+  });
+
+  it('turns an unreadable 200 body into 502 instead of throwing', async () => {
+    setDeviceKey('gemini', GEMINI_KEY);
+    upstream.mockResolvedValueOnce(new Response('<html>proxy error</html>', { status: 200 }));
+    const res = await deviceBrokerFetch('/summarize', {
+      method: 'POST',
+      body: JSON.stringify({ transcript: '[00:10] Hello.' }),
+    });
+    expect(res.status).toBe(502);
   });
 });
 

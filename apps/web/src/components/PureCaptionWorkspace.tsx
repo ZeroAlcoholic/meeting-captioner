@@ -526,66 +526,70 @@ export function PureCaptionWorkspace() {
   };
   const phaseLabel = phaseLabels[view.phase];
   return (
-    <main className="pure-workspace">
+    // While a meeting runs, `data-running` folds everything that cannot be
+    // changed mid-meeting, so the captions get the screen (see the stylesheet).
+    <main className="pure-workspace" data-running={running ? 'true' : undefined}>
       <header>
         <h1>純字幕與會議逐字稿</h1>
         <p>中文以台灣繁體顯示，英文與原文術語保留。逐字稿自動保存在這台電腦。</p>
       </header>
       <section className="pure-controls" aria-label="純字幕設定">
-        {separateTracks && (
-          <p>
-            雙軌：麥克風與遠端各建立一路雲端轉寫，兩路分別計費。請使用耳機避免遠端聲音再次進入麥克風。
-          </p>
-        )}
-        <label>
-          會議名稱{' '}
-          <input value={title} onChange={(e) => setTitle(e.target.value)} disabled={running} />
-        </label>
-        <label>
-          雲端轉寫{' '}
-          <select
-            value={onlineProvider}
-            disabled={running}
-            onChange={(e) =>
-              settingsStore.getState().setOnlineProvider(e.target.value as 'openai' | 'gemini')
-            }
-          >
-            <option value="openai">OpenAI</option>
-            <option value="gemini">Gemini</option>
-          </select>
-        </label>
-        <label>
-          音源{' '}
-          <select
-            value={separateTracks ? 'mic' : audioSource}
-            disabled={running || separateTracks}
-            onChange={(e) =>
-              settingsStore.getState().setAudioSource(e.target.value as 'mic' | 'system')
-            }
-          >
-            <option value="mic">麥克風</option>
-            <option value="system">分頁／系統音訊</option>
-          </select>
-        </label>
-        <label>
-          收音環境{' '}
-          <select
-            value={micDistance}
-            disabled={running || audioSource === 'system'}
-            onChange={(e) =>
-              settingsStore.getState().setMicDistance(e.target.value as typeof micDistance)
-            }
-          >
-            <option value="meeting">同室多人會議</option>
-            <option value="close">耳麥／近距離</option>
-            <option value="far">遠距收音</option>
-            <option value="off">不做降噪</option>
-          </select>
-        </label>
-        <MicDevicePicker disabled={running || audioSource === 'system'} />
-        <button onClick={() => void start()} disabled={running || persist.state === 'read_only'}>
-          開始純字幕
-        </button>
+        <div className="pure-setup">
+          {separateTracks && (
+            <p>
+              雙軌：麥克風與遠端各建立一路雲端轉寫，兩路分別計費。請使用耳機避免遠端聲音再次進入麥克風。
+            </p>
+          )}
+          <label>
+            會議名稱{' '}
+            <input value={title} onChange={(e) => setTitle(e.target.value)} disabled={running} />
+          </label>
+          <label>
+            雲端轉寫{' '}
+            <select
+              value={onlineProvider}
+              disabled={running}
+              onChange={(e) =>
+                settingsStore.getState().setOnlineProvider(e.target.value as 'openai' | 'gemini')
+              }
+            >
+              <option value="openai">OpenAI</option>
+              <option value="gemini">Gemini</option>
+            </select>
+          </label>
+          <label>
+            音源{' '}
+            <select
+              value={separateTracks ? 'mic' : audioSource}
+              disabled={running || separateTracks}
+              onChange={(e) =>
+                settingsStore.getState().setAudioSource(e.target.value as 'mic' | 'system')
+              }
+            >
+              <option value="mic">麥克風</option>
+              <option value="system">分頁／系統音訊</option>
+            </select>
+          </label>
+          <label>
+            收音環境{' '}
+            <select
+              value={micDistance}
+              disabled={running || audioSource === 'system'}
+              onChange={(e) =>
+                settingsStore.getState().setMicDistance(e.target.value as typeof micDistance)
+              }
+            >
+              <option value="meeting">同室多人會議</option>
+              <option value="close">耳麥／近距離</option>
+              <option value="far">遠距收音</option>
+              <option value="off">不做降噪</option>
+            </select>
+          </label>
+          <MicDevicePicker disabled={running || audioSource === 'system'} />
+          <button onClick={() => void start()} disabled={running || persist.state === 'read_only'}>
+            開始純字幕
+          </button>
+        </div>
         <button onClick={() => void stop()} disabled={!running && view.phase !== 'failed'}>
           停止並保存
         </button>
@@ -615,7 +619,7 @@ export function PureCaptionWorkspace() {
         {phaseLabel} · {(view.backend ?? onlineProvider) === 'gemini' ? 'Gemini' : 'OpenAI'}{' '}
         線上純轉寫；離線純字幕尚未驗收
       </p>
-      <p className="pure-muted">
+      <p className="pure-muted pure-idle-only">
         費用依所選雲端服務計算；此畫面尚未取得實際用量。原始辨識與人工校訂分別留存。
       </p>
       {separateTracks && (
@@ -716,6 +720,7 @@ export function PureCaptionWorkspace() {
             </p>
           )}
         <button
+          className="pure-idle-only"
           disabled={running}
           onClick={() => {
             void retryFinalize();
@@ -724,7 +729,7 @@ export function PureCaptionWorkspace() {
           重試保存／結案
         </button>
         {persist.dataDirectory && (
-          <details>
+          <details className="pure-idle-only">
             <summary>本機保存位置</summary>
             <p>{persist.dataDirectory}</p>
           </details>
@@ -772,11 +777,15 @@ export function PureCaptionWorkspace() {
             </div>
             {!running && page.segments.length > 0 && (
               <PostMeetingBar
+                // Per meeting: opening another one must drop this one's
+                // summary and abort its pending request.
+                key={page.meeting.meetingId}
                 pureArchiveMeeting={{
                   meetingId: page.meeting.meetingId,
                   title: page.meeting.title,
                   createdAt: page.meeting.createdAt,
                   segments: page.segments,
+                  totalSegments: page.totalSegments,
                   ...(page.manifest?.gaps.length
                     ? { gaps: page.manifest.gaps.map((g) => g.cause || '收音或連線中斷缺口') }
                     : {}),

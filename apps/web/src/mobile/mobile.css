@@ -450,3 +450,10 @@ a {
   line-height: 1.55;
   color: var(--m-text);
 }
+
+.m-summary-brief {
+  margin: 0.5rem 0 0;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

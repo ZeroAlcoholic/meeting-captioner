@@ -20,3 +20,4 @@ export const NormalizedEvent = z.discriminatedUnion('kind', [
 ]);
 export type NormalizedEvent = z.infer<typeof NormalizedEvent>;
 export * from './meeting-event.js';
+export * from './meeting-summary.js';

@@ -1,3 +1,8 @@
+import {
+  GEMINI_SUMMARY_MODEL,
+  OPENAI_SUMMARY_MODEL,
+  SUMMARY_MAX_TRANSCRIPT_CHARS,
+} from '@meeting-audio/contracts';
 import { ONLINE_SERVICE_URL } from '../config.js';
 import { serviceFetch } from '../providers/service-fetch.js';
 import type { CaptionSegment, CaptionTranslation } from '../store/caption-store.js';
@@ -7,9 +12,33 @@ export interface SummaryResult {
   provider: 'gemini' | 'openai';
   model: string;
   fallbackUsed: boolean;
+  /** The model stopped at its output limit; the summary text ends early. */
+  truncated: boolean;
+  /** The occasion in a few sentences, when the quick first pass produced one. */
+  brief?: string;
 }
 
-const MAX_TRANSCRIPT_CHARS = 180_000;
+const OMITTED_HEAD_NOTE = '（逐字稿過長，較早的內容已省略；以下從會議中段開始）';
+// Headroom under the route limit for the note above.
+const MAX_TRANSCRIPT_CHARS = SUMMARY_MAX_TRANSCRIPT_CHARS - 20_000;
+
+/**
+ * Keep the most recent part of an over-long transcript. Cuts on a line
+ * boundary so the model never sees half a line with no timestamp, and says so
+ * in the text so the summary does not present the tail as the whole meeting.
+ */
+export function boundSummaryTranscript(transcript: string): string {
+  if (transcript.length <= MAX_TRANSCRIPT_CHARS) return transcript;
+  const cut = transcript.length - MAX_TRANSCRIPT_CHARS;
+  const tail = transcript.slice(cut);
+  const firstBreak = tail.indexOf('\n');
+  // A cut that lands exactly on a line start already holds only whole lines.
+  const whole =
+    transcript[cut - 1] !== '\n' && firstBreak >= 0 && firstBreak < tail.length - 1
+      ? tail.slice(firstBreak + 1)
+      : tail;
+  return `${OMITTED_HEAD_NOTE}\n${whole}`;
+}
 
 function pad(n: number): string {
   return String(n).padStart(2, '0');
@@ -48,9 +77,51 @@ export function buildSummaryTranscript(
       lines.push(`[${stamp}] ${target || source}`);
     }
   }
-  const joined = lines.join('\n');
-  if (joined.length <= MAX_TRANSCRIPT_CHARS) return joined;
-  return joined.slice(-MAX_TRANSCRIPT_CHARS);
+  return boundSummaryTranscript(lines.join('\n'));
+}
+
+/** The parts of the archive JSON export (`/meetings/:id/export?format=json`) a summary needs. */
+export interface ArchiveSummarySnapshot {
+  segments?: ReadonlyArray<Pick<CaptionSegment, 'segmentId' | 'text' | 'startMs'>>;
+  translations?: Readonly<
+    Record<
+      string,
+      Pick<CaptionTranslation, 'targetText'> & {
+        sourceSegmentId?: string;
+        sourceText?: string;
+        updatedAt?: string;
+      }
+    >
+  >;
+}
+
+/**
+ * Timestamped transcript from an archived meeting. Covers what the archive's
+ * own text export covers: every segment with its translation, plus translated
+ * turns that have no source segment (placed by the time they were observed).
+ */
+export function buildArchiveSummaryTranscript(
+  snapshot: ArchiveSummarySnapshot,
+  baseMs: number | null,
+): string {
+  const segments = snapshot.segments ?? [];
+  const translations = snapshot.translations ?? {};
+  const known = new Set(segments.map((segment) => segment.segmentId));
+  const rows: Array<Pick<CaptionSegment, 'segmentId' | 'text' | 'startMs'>> = [...segments];
+  const targets: Record<string, Pick<CaptionTranslation, 'targetText'>> = { ...translations };
+  for (const [key, translation] of Object.entries(translations)) {
+    if (known.has(translation.sourceSegmentId ?? key)) continue;
+    const observed = Date.parse(translation.updatedAt ?? '');
+    const segmentId = `translation-only:${key}`;
+    rows.push({
+      segmentId,
+      text: translation.sourceText ?? '',
+      startMs: Number.isFinite(observed) ? observed : (baseMs ?? 0),
+    });
+    targets[segmentId] = translation;
+  }
+  rows.sort((a, b) => a.startMs - b.startMs);
+  return buildSummaryTranscript(rows, targets, baseMs);
 }
 
 /**
@@ -61,22 +132,32 @@ export async function requestMeetingSummary(options: {
   transcript: string;
   preferredProvider?: 'gemini' | 'openai';
   gaps?: string[];
+  /** From requestMeetingBrief: lets the report take the shape the occasion needs. */
+  brief?: string;
   signal?: AbortSignal;
 }): Promise<SummaryResult> {
   const text = options.transcript.trim();
   if (!text) {
     throw new Error('尚無可摘要的逐字稿內容');
   }
-  const res = await serviceFetch(`${ONLINE_SERVICE_URL}/summarize`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      transcript: text.length > MAX_TRANSCRIPT_CHARS ? text.slice(-MAX_TRANSCRIPT_CHARS) : text,
-      ...(options.preferredProvider ? { preferredProvider: options.preferredProvider } : {}),
-      ...(options.gaps && options.gaps.length > 0 ? { gaps: options.gaps.slice(0, 50) } : {}),
-    }),
-    ...(options.signal ? { signal: options.signal } : {}),
-  });
+  let res: Response;
+  try {
+    res = await serviceFetch(`${ONLINE_SERVICE_URL}/summarize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        transcript: boundSummaryTranscript(text),
+        ...(options.preferredProvider ? { preferredProvider: options.preferredProvider } : {}),
+        ...(options.gaps && options.gaps.length > 0 ? { gaps: options.gaps.slice(0, 50) } : {}),
+        ...(options.brief ? { brief: options.brief } : {}),
+      }),
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+  } catch (error) {
+    if (options.signal?.aborted) throw error;
+    // fetch rejects with an English TypeError when the service or network is unreachable.
+    throw new Error('無法連線到摘要服務，請確認網路或本機服務仍在執行後再試。');
+  }
   if (!res.ok) {
     if (res.status === 401 || res.status === 403) {
       throw new Error('摘要服務金鑰被拒絕或受 IP 白名單限制，請檢查 Gemini／OpenAI 金鑰設定。');
@@ -90,16 +171,89 @@ export async function requestMeetingSummary(options: {
     if (res.status === 504) {
       throw new Error('摘要生成逾時，請再試一次。');
     }
+    if (res.status === 502) {
+      throw new Error('摘要模型沒有回傳內容或暫時無法使用，請再試一次。');
+    }
+    if (res.status === 400 || res.status === 413) {
+      // Either our own body check or the provider refused the request (a
+      // mistyped Gemini key is a 400), so the message must not blame one cause.
+      throw new Error(
+        `摘要請求被拒絕（HTTP ${res.status}）。請先確認金鑰正確；逐字稿極長時請改用較短的會議再試。`,
+      );
+    }
     throw new Error(`摘要生成失敗（HTTP ${res.status}）`);
   }
-  const data = (await res.json()) as Partial<SummaryResult>;
+  let data: Partial<SummaryResult>;
+  try {
+    data = (await res.json()) as Partial<SummaryResult>;
+  } catch {
+    throw new Error('摘要服務回傳內容無法讀取，請再試一次。');
+  }
   if (typeof data.summary !== 'string' || !data.summary.trim()) {
     throw new Error('摘要服務回傳空內容');
   }
+  const provider = data.provider === 'openai' ? 'openai' : 'gemini';
   return {
     summary: data.summary.trim(),
-    provider: data.provider === 'openai' ? 'openai' : 'gemini',
-    model: typeof data.model === 'string' ? data.model : 'gemini-3.8-flash',
+    provider,
+    model:
+      typeof data.model === 'string'
+        ? data.model
+        : provider === 'openai'
+          ? OPENAI_SUMMARY_MODEL
+          : GEMINI_SUMMARY_MODEL,
     fallbackUsed: Boolean(data.fallbackUsed),
+    truncated: data.truncated === true,
+    ...(options.brief ? { brief: options.brief } : {}),
   };
+}
+
+/**
+ * Quick first pass: what kind of occasion this was, in a few sentences. It is
+ * an aid, never a gate, so every failure yields null and the summary goes
+ * ahead without it. Only the caller's own abort is rethrown.
+ */
+export async function requestMeetingBrief(options: {
+  transcript: string;
+  preferredProvider?: 'gemini' | 'openai';
+  signal?: AbortSignal;
+}): Promise<string | null> {
+  const text = options.transcript.trim();
+  if (!text) return null;
+  try {
+    const res = await serviceFetch(`${ONLINE_SERVICE_URL}/summarize/brief`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        transcript: boundSummaryTranscript(text),
+        ...(options.preferredProvider ? { preferredProvider: options.preferredProvider } : {}),
+      }),
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { brief?: unknown };
+    const brief = typeof data.brief === 'string' ? data.brief.trim() : '';
+    return brief || null;
+  } catch (error) {
+    if (options.signal?.aborted) throw error;
+    return null;
+  }
+}
+
+/**
+ * The whole two-pass summary: the brief first (reported through `onBrief` the
+ * moment it arrives, so the user is not left waiting on a blank screen), then
+ * the full report shaped by it.
+ */
+export async function summarizeMeetingInTwoPasses(options: {
+  transcript: string;
+  preferredProvider?: 'gemini' | 'openai';
+  gaps?: string[];
+  signal?: AbortSignal;
+  onBrief?: (brief: string) => void;
+}): Promise<SummaryResult> {
+  const { onBrief, ...request } = options;
+  const brief = await requestMeetingBrief(request);
+  if (brief) onBrief?.(brief);
+  return requestMeetingSummary({ ...request, ...(brief ? { brief } : {}) });
 }

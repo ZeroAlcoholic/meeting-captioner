@@ -93,6 +93,15 @@ body {
   cursor: pointer;
 }
 
+/* Closed, it is a single quiet line: it must not take caption space. */
+.meeting-backup:not([open]) {
+  margin: 0.25rem 1.25rem;
+  padding: 0.3rem 1rem;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-1);
+}
+
 .meeting-backup button {
   margin: 0.25rem 0.5rem 0.25rem 0;
   padding: 0.4rem 0.7rem;
@@ -216,6 +225,17 @@ body {
   color: #e2e8f0;
 }
 
+.post-meeting-brief .post-meeting-meta {
+  margin-left: 0.6rem;
+}
+
+.post-meeting-brief p {
+  margin: 0.5rem 0 0;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .post-meeting-meta {
   font-size: 0.76rem;
   color: #94a3b8;
@@ -224,7 +244,8 @@ body {
 .post-meeting-summary-body {
   margin: 0.45rem 0 0;
   padding: 0.6rem 0.75rem;
-  max-height: 240px;
+  /* Tall enough to read a report without scrolling a letterbox. */
+  max-height: min(60vh, 560px);
   overflow-y: auto;
   white-space: pre-wrap;
   word-break: break-word;

@@ -12,22 +12,32 @@
  * Never logs or echoes a key, and never forwards an upstream error body (it can
  * carry tenant details) — only the status and Retry-After.
  */
+import {
+  buildSummaryBriefUserPrompt,
+  buildSummaryUserPrompt,
+  GEMINI_SUMMARY_MODEL,
+  GEMINI_SUMMARY_STREAM_URL,
+  geminiSummaryRequestBody,
+  nextSummaryAttemptTimeoutMs,
+  OPENAI_SUMMARY_MODEL,
+  OPENAI_SUMMARY_URL,
+  openaiSummaryRequestBody,
+  readOpenAISummary,
+  readSummaryEventStream,
+  SUMMARY_BRIEF_MAX_CHARS,
+  SUMMARY_BRIEF_SYSTEM_PROMPT,
+  SUMMARY_BRIEF_TIMEOUT_MS,
+  SUMMARY_MAX_TRANSCRIPT_CHARS,
+  SUMMARY_SYSTEM_PROMPT,
+  type SummaryProvider,
+  type SummaryReadResult,
+} from '@meeting-audio/contracts';
 import { getDeviceKeys } from './device-keys.js';
 
 const OPENAI_CLIENT_SECRETS_URL = 'https://api.openai.com/v1/realtime/translations/client_secrets';
-const OPENAI_CHAT_URL = 'https://api.openai.com/v1/chat/completions';
-const OPENAI_SUMMARY_MODEL = 'gpt-5.4-mini';
 const GEMINI_AUTH_TOKENS_URL = 'https://generativelanguage.googleapis.com/v1beta/auth_tokens';
 /** Kept identical to the server allowlist (services/online/src/config.ts). */
 const GEMINI_LIVE_MODEL = 'models/gemini-3.5-live-translate-preview';
-const GEMINI_SUMMARY_MODEL = 'gemini-3.8-flash';
-const GEMINI_GENERATE_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_SUMMARY_MODEL}:generateContent`;
-const SUMMARY_SYSTEM_PROMPT =
-  '你是專業商務會議記錄專家。會議常涉及金融保險（如核保、理賠、保費、法遵）、AI／軟體工程（如模型指標、架構、延遲、部署）或商務決策。' +
-  '請嚴格根據提供的逐字稿與時間戳記，以台灣繁體中文慣用語輸出精準摘要（僅針對實際討論內容摘要，未提及之領域切勿套用；嚴禁「討論了…」等空洞描述；所有關鍵金額、百分比、指標、專有名詞與英文縮寫須完整保留並標註 [MM:SS] 時間錨點）：\n' +
-  '【一、核心結論與重點】條列具體決議、主張與關鍵數據（附 [MM:SS]）。\n' +
-  '【二、待辦事項與下一步】條列「具體行動｜負責方｜時程」（若無則寫「無明確待辦事項」）。\n' +
-  '【三、待確認議題與風險】未定案爭議、技術／法規限制或收音中斷缺口（若無則省略；不得跨缺口臆測）。';
 const UPSTREAM_TIMEOUT_MS = 10_000;
 /** OpenAI translation sessions cap near 30 min; renew earlier (server default). */
 const SESSION_RENEW_MS = 25 * 60 * 1000;
@@ -51,12 +61,30 @@ function retryAfter(upstream: Response): Record<string, string> {
     : {};
 }
 
-/** Caller abort and our own deadline both cancel the upstream request. */
-async function upstream(
+/**
+ * Caller abort and our own deadline both cancel the upstream request. They
+ * stop applying once this returns, so a caller whose response body can be slow
+ * passes `consume` to read it while both are still in force.
+ */
+function upstream(
   url: string,
   init: RequestInit,
   callerSignal: AbortSignal | null | undefined,
-): Promise<Response | 'timeout'> {
+): Promise<Response | 'timeout'>;
+function upstream<T>(
+  url: string,
+  init: RequestInit,
+  callerSignal: AbortSignal | null | undefined,
+  timeoutMs: number,
+  consume: (res: Response) => Promise<T>,
+): Promise<T | 'timeout'>;
+async function upstream<T>(
+  url: string,
+  init: RequestInit,
+  callerSignal: AbortSignal | null | undefined,
+  timeoutMs: number = UPSTREAM_TIMEOUT_MS,
+  consume?: (res: Response) => Promise<T>,
+): Promise<Response | T | 'timeout'> {
   const controller = new AbortController();
   let timedOut = false;
   const onAbort = () => controller.abort(callerSignal?.reason);
@@ -65,9 +93,10 @@ async function upstream(
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, UPSTREAM_TIMEOUT_MS);
+  }, timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    return consume ? await consume(res) : res;
   } catch (error) {
     if (timedOut) return 'timeout';
     throw error; // caller abort or network failure: same as a real fetch
@@ -202,7 +231,15 @@ async function mintGemini(init: RequestInit | undefined): Promise<Response> {
   return json(200, { token: data.name, model: GEMINI_LIVE_MODEL });
 }
 
-async function summarizeDevice(init: RequestInit | undefined): Promise<Response> {
+/**
+ * `brief` is the quick first pass (the occasion in a few sentences); `summary`
+ * is the full report. Same providers, fallback and deadlines; only the prompt,
+ * the per-attempt deadline and the reply shape differ.
+ */
+async function summarizeDevice(
+  init: RequestInit | undefined,
+  kind: 'summary' | 'brief',
+): Promise<Response> {
   const keys = getDeviceKeys();
   if (!keys.gemini && !keys.openai) {
     return json(503, { error: 'No API key is saved on this device' });
@@ -223,129 +260,132 @@ async function summarizeDevice(init: RequestInit | undefined): Promise<Response>
     Array.isArray(rawGaps) && rawGaps.every((g) => typeof g === 'string')
       ? (rawGaps as string[]).map((g) => g.trim()).filter(Boolean)
       : undefined;
-  if (!transcript || transcript.length > 200_000) {
+  if (!transcript || transcript.length > SUMMARY_MAX_TRANSCRIPT_CHARS) {
     return json(400, { error: 'Invalid request body' });
   }
+  const brief = typeof body['brief'] === 'string' ? body['brief'] : undefined;
+  const systemPrompt = kind === 'brief' ? SUMMARY_BRIEF_SYSTEM_PROMPT : SUMMARY_SYSTEM_PROMPT;
   const userPrompt =
-    gaps && gaps.length > 0
-      ? `已知收音／連線中斷缺口（此區間無紀錄，請於風險段標註並切勿臆測）：${gaps.join('；')}\n\n逐字稿：\n${transcript}`
-      : `逐字稿：\n${transcript}`;
+    kind === 'brief'
+      ? buildSummaryBriefUserPrompt(transcript)
+      : buildSummaryUserPrompt(transcript, gaps, brief);
+  const perAttemptMs = kind === 'brief' ? SUMMARY_BRIEF_TIMEOUT_MS : undefined;
 
-  const order: Array<'gemini' | 'openai'> = [];
-  const other: 'gemini' | 'openai' = preferred === 'openai' ? 'gemini' : 'openai';
+  const order: SummaryProvider[] = [];
+  const other: SummaryProvider = preferred === 'openai' ? 'gemini' : 'openai';
   if (keys[preferred]) order.push(preferred);
   if (keys[other]) order.push(other);
 
+  // Every failed attempt overwrites all three, so the reply always describes
+  // the LAST attempt and never a stale earlier one.
   let lastStatus = 502;
   let lastError = 'Summary upstream error';
   let lastHeaders: Record<string, string> = {};
+  // A cut-off answer is kept only as a last resort, behind every provider.
+  let partial: Response | undefined;
+  const startedAt = Date.now();
 
   for (let idx = 0; idx < order.length; idx++) {
     const candidate = order[idx]!;
-    if (candidate === 'gemini') {
-      const res = await upstream(
-        GEMINI_GENERATE_URL,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': keys.gemini!,
-          },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: SUMMARY_SYSTEM_PROMPT }] },
-            contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-            generationConfig: {
-              thinkingConfig: { thinkingLevel: 'low' },
-            },
-          }),
-        },
-        init?.signal,
-      );
-      if (res === 'timeout') {
-        lastStatus = 504;
-        lastError = 'Gemini summary request timed out';
-        continue;
+    const label = candidate === 'gemini' ? 'Gemini' : 'OpenAI';
+    const model = candidate === 'gemini' ? GEMINI_SUMMARY_MODEL : OPENAI_SUMMARY_MODEL;
+    // OpenAI refuses streaming on some accounts with a 400; the same request
+    // is then sent once more as a single-shot one.
+    for (const streamed of candidate === 'openai' ? [true, false] : [true]) {
+      const timeoutMs = nextSummaryAttemptTimeoutMs(Date.now() - startedAt, perAttemptMs);
+      if (timeoutMs === null) break;
+      // Streamed, and read inside the deadline: a phone browser drops a request
+      // that stays silent for about a minute, and a long summary takes longer.
+      let attempt: { res: Response; text: string | null } | 'timeout';
+      try {
+        attempt = await upstream(
+          candidate === 'gemini' ? GEMINI_SUMMARY_STREAM_URL : OPENAI_SUMMARY_URL,
+          candidate === 'gemini'
+            ? {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'x-goog-api-key': keys.gemini! },
+                body: JSON.stringify(geminiSummaryRequestBody(userPrompt, systemPrompt)),
+              }
+            : {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${keys.openai!}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify(
+                  openaiSummaryRequestBody(userPrompt, { stream: streamed, systemPrompt }),
+                ),
+              },
+          init?.signal,
+          timeoutMs,
+          async (res) => ({ res, text: res.ok ? await res.text() : null }),
+        );
+      } catch (error) {
+        if (init?.signal?.aborted) throw error; // caller abort: same as a real fetch
+        // Unreachable provider (DNS, CORS, offline) or a connection lost
+        // mid-answer: the other one may still work.
+        lastStatus = 502;
+        lastError = `${label} summary upstream unreachable`;
+        lastHeaders = {};
+        break;
       }
-      if (!res.ok) {
+      lastHeaders = {};
+      if (attempt === 'timeout') {
+        lastStatus = 504;
+        lastError = `${label} summary request timed out`;
+        break;
+      }
+      const { res, text } = attempt;
+      if (text === null) {
         await res.body?.cancel().catch(() => {});
         lastStatus = res.status < 500 ? res.status : 502;
         lastError =
           res.status === 401 || res.status === 403
-            ? 'Upstream rejected the Gemini API key'
+            ? `Upstream rejected the ${label} API key`
             : res.status === 429
-              ? 'Gemini rate-limited; retry shortly'
-              : `Gemini returned ${res.status}`;
-        lastHeaders = res.status === 429 ? retryAfter(res) : {};
-        continue;
+              ? `${label} rate-limited; retry shortly`
+              : `${label} returned ${res.status}`;
+        if (res.status === 429) lastHeaders = retryAfter(res);
+        if (streamed && res.status === 400) continue;
+        break;
       }
-      const data = (await res.json()) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-      };
-      const summary =
-        data.candidates?.[0]?.content?.parts
-          ?.map((p) => p.text ?? '')
-          .join('')
-          .trim() ?? '';
-      if (summary) {
-        return json(200, {
-          summary,
-          provider: 'gemini',
-          model: GEMINI_SUMMARY_MODEL,
-          fallbackUsed: idx > 0,
-        });
+      const parsed = streamed ? readSummaryEventStream(candidate, text) : readSingleShot(text);
+      if (!parsed.ok) {
+        lastStatus = 502;
+        lastError = `${label} returned no summary (${parsed.reason})`;
+        break;
       }
-    } else {
-      const res = await upstream(
-        OPENAI_CHAT_URL,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${keys.openai!}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            model: OPENAI_SUMMARY_MODEL,
-            messages: [
-              { role: 'system', content: SUMMARY_SYSTEM_PROMPT },
-              { role: 'user', content: userPrompt },
-            ],
-          }),
-        },
-        init?.signal,
-      );
-      if (res === 'timeout') {
-        lastStatus = 504;
-        lastError = 'OpenAI summary request timed out';
-        continue;
+      if (kind === 'brief') {
+        // A cut-off or runaway brief would steer the report wrongly; better none.
+        if (parsed.truncated || parsed.summary.length > SUMMARY_BRIEF_MAX_CHARS) {
+          lastStatus = 502;
+          lastError = `${label} summary brief unusable`;
+          break;
+        }
+        return json(200, { brief: parsed.summary, provider: candidate });
       }
-      if (!res.ok) {
-        await res.body?.cancel().catch(() => {});
-        lastStatus = res.status < 500 ? res.status : 502;
-        lastError =
-          res.status === 401 || res.status === 403
-            ? 'Upstream rejected the API key'
-            : res.status === 429
-              ? 'Upstream rate-limited; retry shortly'
-              : `Upstream returned ${res.status}`;
-        lastHeaders = res.status === 429 ? retryAfter(res) : {};
-        continue;
-      }
-      const data = (await res.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
-      };
-      const summary = data.choices?.[0]?.message?.content?.trim() ?? '';
-      if (summary) {
-        return json(200, {
-          summary,
-          provider: 'openai',
-          model: OPENAI_SUMMARY_MODEL,
-          fallbackUsed: idx > 0,
-        });
-      }
+      const reply = json(200, {
+        summary: parsed.summary,
+        provider: candidate,
+        model,
+        fallbackUsed: idx > 0,
+        ...(parsed.truncated ? { truncated: true } : {}),
+      });
+      if (!parsed.stopped) return reply;
+      partial ??= reply;
+      break;
     }
   }
 
-  return json(lastStatus, { error: lastError }, lastHeaders);
+  return partial ?? json(lastStatus, { error: lastError }, lastHeaders);
+}
+
+function readSingleShot(text: string): SummaryReadResult {
+  try {
+    return readOpenAISummary(JSON.parse(text));
+  } catch {
+    return { ok: false, reason: 'unreadable_response' };
+  }
 }
 
 /** Drop-in for `fetch` on the service paths; anything else is a 404, never the network. */
@@ -356,6 +396,7 @@ export const deviceBrokerFetch: typeof fetch = async (input, init) => {
   if (method === 'GET' && path.endsWith('/session/info')) return sessionInfo();
   if (method === 'POST' && path.endsWith('/session/gemini')) return mintGemini(init);
   if (method === 'POST' && path.endsWith('/session')) return mintOpenAI(init);
-  if (method === 'POST' && path.endsWith('/summarize')) return summarizeDevice(init);
+  if (method === 'POST' && path.endsWith('/summarize/brief')) return summarizeDevice(init, 'brief');
+  if (method === 'POST' && path.endsWith('/summarize')) return summarizeDevice(init, 'summary');
   return json(404, { error: 'Not available in the phone build' });
 };
