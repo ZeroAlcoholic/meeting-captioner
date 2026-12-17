@@ -25,6 +25,7 @@ import { useSummaryRun } from '../export/use-summary-run.js';
 import { deviceBrokerFetch } from './device-broker.js';
 import { buildReportText, reportFileName, saveReportFile } from './report-file.js';
 import { retryOnceAfterHidden } from './retry-after-hidden.js';
+import { stageView } from './stage-view.js';
 import { SummaryText } from './SummaryText.js';
 import {
   getDeviceKeys,
@@ -245,6 +246,18 @@ function Reader({ running, fontStep }: { running: boolean; fontStep: number }) {
     const el = scroller.current;
     if (el && pinned.current) el.scrollTop = el.scrollHeight;
   }, [segments, translations, liveText, bilingual, fontStep]);
+  // The reader also changes size when a card opens above it or the phone is
+  // turned. Its scroll offset stays where it was, so the newest lines would
+  // drop out of view with no new caption to bring them back.
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el || typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(() => {
+      if (pinned.current) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   const empty = shown.length === 0 && !hasLive;
   return (
@@ -918,6 +931,15 @@ export function MobileApp() {
   const showResumeAudio =
     running && audio === 'degraded' && audioHealth.reason === 'context_suspended';
   const activeError = error || (!running && !starting && lastError);
+  const stage = stageView({
+    running,
+    summarizing,
+    hasBrief: Boolean(pendingBrief),
+    hasText,
+    hasSummary: summaryResult !== null,
+    summaryOpen,
+    hasSummaryError: summaryError !== null,
+  });
 
   return (
     <div
@@ -971,41 +993,57 @@ export function MobileApp() {
       )}
 
       {hasAnyKey && !onboarding ? (
-        <div className="m-stage">
+        <div
+          className="m-stage"
+          data-card={stage.card ? '' : undefined}
+          data-alert={stage.error ? '' : undefined}
+        >
           {/* Shown from the tap, not from the first answer: the screen changes
-              once, under the user's finger, and never looks idle. While
-              captions are live again only a finished brief may take room. */}
-          {summarizing && (pendingBrief || !running) && (
+              once, under the user's finger, and never looks idle. */}
+          {stage.progress && (
             <section
               className="m-summary-card"
               aria-label="會議速寫"
-              aria-live="polite"
-              aria-busy={!pendingBrief}
               data-testid="m-summary-progress"
             >
               <header className="m-summary-head">
-                <h2 className="m-summary-title">{pendingBrief ? '會議速寫' : '正在閱讀逐字稿'}</h2>
-                <span className="m-progress-note">
-                  {pendingBrief ? '完整摘要產生中' : '會先給一段速寫'}
-                </span>
+                <h2 className="m-summary-title">{pendingBrief ? '會議速寫' : '摘要產生中'}</h2>
+                {/* Next to the progress it stops, and the bottom bar keeps the
+                    same buttons before, during and after a summary. */}
+                <button
+                  type="button"
+                  className="m-quiet"
+                  onClick={summaryRun.cancel}
+                  data-testid="m-cancel-summary"
+                >
+                  取消
+                </button>
               </header>
-              {pendingBrief ? (
-                <p className="m-summary-brief" data-testid="m-summary-brief">
-                  {pendingBrief}
+              <div className="m-progress-body" aria-live="polite" aria-busy={!pendingBrief}>
+                {pendingBrief && (
+                  <p className="m-summary-brief" data-testid="m-summary-brief">
+                    {pendingBrief}
+                  </p>
+                )}
+                <p className="m-progress-note">
+                  {pendingBrief ? '完整摘要產生中…' : '正在閱讀逐字稿，會先給一段速寫…'}
                 </p>
-              ) : (
                 <div className="m-skeleton" aria-hidden="true">
                   <i />
                   <i />
                   <i />
-                  <i />
-                  <i />
-                  <i />
+                  {!pendingBrief && (
+                    <>
+                      <i />
+                      <i />
+                      <i />
+                    </>
+                  )}
                 </div>
-              )}
+              </div>
             </section>
           )}
-          {!running && hasText && summaryResult && summaryOpen && !summarizing && (
+          {stage.report && summaryResult && (
             <section
               className="m-summary-card"
               aria-label="會議精準摘要"
@@ -1038,7 +1076,7 @@ export function MobileApp() {
               <SummaryText text={summaryResult.summary} />
             </section>
           )}
-          {summaryError && !summarizing && (
+          {stage.error && (
             <div className="m-alert m-summary-error" role="alert" data-testid="m-summary-error">
               <span>{summaryError}</span>
               <span className="m-alert-actions">
@@ -1127,16 +1165,6 @@ export function MobileApp() {
                       : '✦ 看摘要'
                     : '✦ 產生摘要'}
               </button>
-              {summarizing && (
-                <button
-                  type="button"
-                  className="m-quiet"
-                  onClick={summaryRun.cancel}
-                  data-testid="m-cancel-summary"
-                >
-                  取消
-                </button>
-              )}
               {canShare && (
                 <button type="button" onClick={() => void share()}>
                   分享

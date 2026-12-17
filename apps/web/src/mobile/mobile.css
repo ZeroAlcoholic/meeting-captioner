@@ -364,10 +364,10 @@ a {
 .m-onboard details {
   margin: 12px 0;
 }
+/* Stays a list item: that is what draws the open/closed marker. */
 .m-onboard summary {
-  display: flex;
-  align-items: center;
-  min-height: var(--m-tap);
+  padding: 12px 0;
+  line-height: 20px;
   color: var(--m-dim);
 }
 .m-key {
@@ -441,7 +441,9 @@ a {
   /* Scrolling to the end of the sheet must not start scrolling the page behind. */
   overscroll-behavior: contain;
   /* A focused key field scrolls clear of the sticky header. */
-  scroll-padding-top: 64px;
+  scroll-padding-top: 76px;
+  /* With the keyboard up, the field comes into view with its buttons under it. */
+  scroll-padding-bottom: 120px;
   padding: 8px calc(var(--m-pad) + env(safe-area-inset-right))
     calc(20px + env(safe-area-inset-bottom)) calc(var(--m-pad) + env(safe-area-inset-left));
   border-radius: 16px 16px 0 0;
@@ -450,12 +452,16 @@ a {
 }
 .m-sheet header {
   position: sticky;
-  top: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   z-index: 1;
-  padding: 6px 0;
+  /* Reaches up over the sheet's own top padding, so nothing scrolled under
+     the header shows above or below it. */
+  top: -8px;
+  margin: -8px 0 0;
+  padding: 14px 0 8px;
+  border-bottom: 1px solid var(--m-line);
   background: var(--m-bg);
 }
 .m-sheet h2 {
@@ -560,7 +566,16 @@ a {
   font-size: inherit;
   font-weight: 700;
 }
+.m-progress-body {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 .m-progress-note {
+  margin: 0;
   color: var(--m-dim);
   font-size: 0.85rem;
 }
@@ -618,8 +633,6 @@ a {
 
 .m-summary-brief {
   margin: 0;
-  min-height: 0;
-  overflow-y: auto;
   line-height: 1.7;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -651,14 +664,11 @@ a {
 
 /* One column has no room for an error and a report at once. The error is the
    newer fact and carries the way forward; the report returns when it closes. */
-@media not ((min-width: 700px) or ((orientation: landscape) and (min-width: 560px))) {
-  .m-stage:has(> .m-summary-error) > .m-summary-card {
-    display: none;
-  }
+.m-stage[data-alert] > .m-summary-card {
+  display: none;
 }
 /* Tablet, and a phone on its side: captions and the summary sit side by side,
-   so neither covers the other and both use the full height. Without :has()
-   the one-column layout above stays in force. */
+   so neither covers the other and both use the full height. */
 @media (min-width: 700px), (orientation: landscape) and (min-width: 560px) {
   .m-app {
     max-width: 1100px;
@@ -667,20 +677,22 @@ a {
   .m-reader > .m-note {
     max-width: 46rem;
   }
-  .m-stage:has(> .m-summary-card) {
+  .m-stage[data-card] {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
   }
-  .m-stage:has(> .m-summary-card) > .m-alert {
+  .m-stage[data-card] > .m-alert {
     grid-column: 1 / -1;
     grid-row: 1;
   }
-  .m-stage:has(> .m-summary-card) > .m-reader {
+  .m-stage[data-card] > .m-reader {
     grid-column: 1;
     grid-row: 2;
   }
-  .m-stage:has(> .m-summary-card) > .m-summary-card {
+  .m-stage[data-card] > .m-summary-card {
+    /* Two columns have room for the error and the report together. */
+    display: flex;
     grid-column: 2;
     grid-row: 2;
     align-self: start;
