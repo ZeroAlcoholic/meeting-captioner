@@ -25,6 +25,7 @@ import { useSummaryRun } from '../export/use-summary-run.js';
 import { deviceBrokerFetch } from './device-broker.js';
 import { buildReportText, reportFileName, saveReportFile } from './report-file.js';
 import { retryOnceAfterHidden } from './retry-after-hidden.js';
+import { SummaryText } from './SummaryText.js';
 import {
   getDeviceKeys,
   maskKey,
@@ -970,31 +971,50 @@ export function MobileApp() {
       )}
 
       {hasAnyKey && !onboarding ? (
-        <>
-          {summarizing && pendingBrief && (
+        <div className="m-stage">
+          {/* Shown from the tap, not from the first answer: the screen changes
+              once, under the user's finger, and never looks idle. While
+              captions are live again only a finished brief may take room. */}
+          {summarizing && (pendingBrief || !running) && (
             <section
               className="m-summary-card"
               aria-label="會議速寫"
               aria-live="polite"
-              data-testid="m-summary-brief"
+              aria-busy={!pendingBrief}
+              data-testid="m-summary-progress"
             >
               <header className="m-summary-head">
-                <strong>會議速寫</strong>
-                <span>完整摘要產生中…</span>
+                <h2 className="m-summary-title">{pendingBrief ? '會議速寫' : '正在閱讀逐字稿'}</h2>
+                <span className="m-progress-note">
+                  {pendingBrief ? '完整摘要產生中' : '會先給一段速寫'}
+                </span>
               </header>
-              <p className="m-summary-brief">{pendingBrief}</p>
+              {pendingBrief ? (
+                <p className="m-summary-brief" data-testid="m-summary-brief">
+                  {pendingBrief}
+                </p>
+              ) : (
+                <div className="m-skeleton" aria-hidden="true">
+                  <i />
+                  <i />
+                  <i />
+                  <i />
+                  <i />
+                  <i />
+                </div>
+              )}
             </section>
           )}
-          {!running && hasText && summaryResult && summaryOpen && (
+          {!running && hasText && summaryResult && summaryOpen && !summarizing && (
             <section
               className="m-summary-card"
               aria-label="會議精準摘要"
               data-testid="m-summary-card"
             >
               <header className="m-summary-head">
-                <strong>
+                <h2 className="m-summary-title">
                   AI 精準摘要（{summaryResult.provider === 'gemini' ? 'Gemini' : 'OpenAI'}）
-                </strong>
+                </h2>
                 <div className="m-summary-actions">
                   <button
                     type="button"
@@ -1015,7 +1035,7 @@ export function MobileApp() {
                   </button>
                 </div>
               </header>
-              <pre className="m-summary-body">{summaryResult.summary}</pre>
+              <SummaryText text={summaryResult.summary} />
             </section>
           )}
           {summaryError && !summarizing && (
@@ -1039,7 +1059,7 @@ export function MobileApp() {
             </div>
           )}
           <Reader running={running} fontStep={fontStep} />
-        </>
+        </div>
       ) : (
         <main className="m-reader m-onboard" data-testid="m-onboard">
           <h1>即時翻譯字幕</h1>
@@ -1065,7 +1085,7 @@ export function MobileApp() {
 
       {notice && (
         <p className="m-toast" role="status">
-          {notice}
+          <span>{notice}</span>
         </p>
       )}
 
@@ -1096,6 +1116,7 @@ export function MobileApp() {
                     void summarize();
                   }
                 }}
+                className="m-key-action"
                 data-testid="m-summarize"
               >
                 {summarizing
