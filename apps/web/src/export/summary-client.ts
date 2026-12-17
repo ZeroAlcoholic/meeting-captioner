@@ -19,6 +19,21 @@ export interface SummaryResult {
   brief?: string;
 }
 
+/**
+ * A summary request that failed. `retryable` is true when nobody refused the
+ * request: the network dropped it, the provider gave no answer, or it ran out
+ * of time. A refused key, a rate limit or a rejected body is not retryable:
+ * sending the same request again gets the same answer and costs again.
+ */
+export class SummaryRequestError extends Error {
+  readonly retryable: boolean;
+  constructor(message: string, retryable: boolean) {
+    super(message);
+    this.name = 'SummaryRequestError';
+    this.retryable = retryable;
+  }
+}
+
 const OMITTED_HEAD_NOTE = '（逐字稿過長，較早的內容已省略；以下從會議中段開始）';
 // Headroom under the route limit for the note above.
 const MAX_TRANSCRIPT_CHARS = SUMMARY_MAX_TRANSCRIPT_CHARS - 20_000;
@@ -157,41 +172,60 @@ export async function requestMeetingSummary(options: {
   } catch (error) {
     if (options.signal?.aborted) throw error;
     // fetch rejects with an English TypeError when the service or network is unreachable.
-    throw new Error('無法連線到摘要服務，請確認網路或本機服務仍在執行後再試。');
+    throw new SummaryRequestError('無法連線到摘要服務，請確認網路或本機服務仍在執行後再試。', true);
   }
   if (!res.ok) {
     if (res.status === 401 || res.status === 403) {
-      throw new Error('摘要服務金鑰被拒絕或受 IP 白名單限制，請檢查 Gemini／OpenAI 金鑰設定。');
+      throw new SummaryRequestError(
+        '摘要服務金鑰被拒絕或受 IP 白名單限制，請檢查 Gemini／OpenAI 金鑰設定。',
+        false,
+      );
     }
     if (res.status === 429) {
-      throw new Error('摘要請求達速率上限，請稍候再試。');
+      throw new SummaryRequestError('摘要請求達速率上限，請稍候再試。', false);
     }
     if (res.status === 503) {
-      throw new Error('尚未設定可用的摘要金鑰（GEMINI_API_KEY 或 OPENAI_API_KEY）。');
+      throw new SummaryRequestError(
+        '尚未設定可用的摘要金鑰（GEMINI_API_KEY 或 OPENAI_API_KEY）。',
+        false,
+      );
     }
     if (res.status === 504) {
-      throw new Error('摘要生成逾時，請再試一次。');
+      throw new SummaryRequestError('摘要生成逾時，請再試一次。', true);
     }
     if (res.status === 502) {
-      throw new Error('摘要模型沒有回傳內容或暫時無法使用，請再試一次。');
+      // The phone build's broker reports a provider it could not reach at all
+      // as a 502 too; that is a network problem, not an empty answer.
+      const detail = await res
+        .json()
+        .then((body: { error?: unknown }) => (typeof body.error === 'string' ? body.error : ''))
+        .catch(() => '');
+      if (/unreachable/.test(detail)) {
+        throw new SummaryRequestError(
+          '連不上摘要服務：網路中斷或連線被阻擋。請確認網路後再試。',
+          true,
+        );
+      }
+      throw new SummaryRequestError('摘要模型沒有回傳內容或暫時無法使用，請再試一次。', true);
     }
     if (res.status === 400 || res.status === 413) {
       // Either our own body check or the provider refused the request (a
       // mistyped Gemini key is a 400), so the message must not blame one cause.
-      throw new Error(
+      throw new SummaryRequestError(
         `摘要請求被拒絕（HTTP ${res.status}）。請先確認金鑰正確；逐字稿極長時請改用較短的會議再試。`,
+        false,
       );
     }
-    throw new Error(`摘要生成失敗（HTTP ${res.status}）`);
+    throw new SummaryRequestError(`摘要生成失敗（HTTP ${res.status}）`, res.status >= 500);
   }
   let data: Partial<SummaryResult>;
   try {
     data = (await res.json()) as Partial<SummaryResult>;
   } catch {
-    throw new Error('摘要服務回傳內容無法讀取，請再試一次。');
+    throw new SummaryRequestError('摘要服務回傳內容無法讀取，請再試一次。', true);
   }
   if (typeof data.summary !== 'string' || !data.summary.trim()) {
-    throw new Error('摘要服務回傳空內容');
+    throw new SummaryRequestError('摘要服務回傳空內容', true);
   }
   const provider = data.provider === 'openai' ? 'openai' : 'gemini';
   return {

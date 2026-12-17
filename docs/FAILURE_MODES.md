@@ -141,15 +141,16 @@ These map to the `HealthEvent.state` enum in `packages/contracts`.
 
 ## Degradation Rules (must hold at all times)
 
-| Trigger                | Required behavior                            |
-| ---------------------- | -------------------------------------------- |
-| Translated audio fails | Keep translated text                         |
-| Translation fails      | Keep source transcript                       |
-| Summary fails          | Keep captions                                |
-| Online fails           | Allow offline or retry                       |
-| Offline fails          | Allow online or retry                        |
-| Audio source ends      | Keep transcript, show restart UI             |
-| Provider switch        | Do not clear transcript unless user requests |
+| Trigger                                                     | Required behavior                                                                      |
+| ----------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| Translated audio fails                                      | Keep translated text                                                                   |
+| Translation fails                                           | Keep source transcript                                                                 |
+| Summary fails                                               | Keep captions                                                                          |
+| Phone summary request dropped (screen locked, app switched) | Retry once when the page is back; otherwise a lasting error with 重試, transcript kept |
+| Online fails                                                | Allow offline or retry                                                                 |
+| Offline fails                                               | Allow online or retry                                                                  |
+| Audio source ends                                           | Keep transcript, show restart UI                                                       |
+| Provider switch                                             | Do not clear transcript unless user requests                                           |
 
 The caption path **never** waits on summary, model load, persistence, or
 animation. See [`CLAUDE.md`](../CLAUDE.md) §"Caption Path Is Sacred".

@@ -123,6 +123,16 @@ a {
   border-color: var(--m-accent);
   color: #fff;
 }
+.m-alert-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 6px;
+}
+.m-alert-actions button {
+  min-height: 36px;
+  padding: 0 12px;
+  font-size: 0.85rem;
+}
 .m-resume-banner {
   width: 100%;
   min-height: 44px;
@@ -222,10 +232,15 @@ a {
 }
 .m-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
+/* A label never breaks inside a button; a row that runs out of width wraps
+   whole buttons onto the next line instead. */
 .m-actions button {
-  flex: 1;
+  flex: 1 1 auto;
+  padding: 0 12px;
+  white-space: nowrap;
 }
 .m-main {
   min-height: 56px;
@@ -418,7 +433,10 @@ a {
   border: 1px solid var(--m-accent);
   border-radius: 12px;
   background: var(--m-panel);
-  max-height: 42dvh;
+  /* After the meeting the report is what the user came for; 「收起」 gives the
+     captions the screen back. */
+  max-height: 62dvh;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -442,6 +460,7 @@ a {
 }
 .m-summary-body {
   margin: 0;
+  min-height: 0;
   overflow-y: auto;
   white-space: pre-wrap;
   word-break: break-word;
@@ -452,7 +471,9 @@ a {
 }
 
 .m-summary-brief {
-  margin: 0.5rem 0 0;
+  margin: 0;
+  min-height: 0;
+  overflow-y: auto;
   line-height: 1.7;
   white-space: pre-wrap;
   overflow-wrap: anywhere;

@@ -18,10 +18,13 @@ import type { CaptionSegment, CaptionTranslation } from '../store/caption-store.
 import {
   buildSummaryTranscript,
   summarizeMeetingInTwoPasses,
+  SummaryRequestError,
   type SummaryResult,
 } from '../export/summary-client.js';
 import { useSummaryRun } from '../export/use-summary-run.js';
 import { deviceBrokerFetch } from './device-broker.js';
+import { buildReportText, reportFileName, saveReportFile } from './report-file.js';
+import { retryOnceAfterHidden } from './retry-after-hidden.js';
 import {
   getDeviceKeys,
   maskKey,
@@ -100,7 +103,12 @@ function readFontStep(): number {
   }
 }
 
-/** Keep the screen on while captioning; the OS drops the lock whenever the tab hides. */
+/**
+ * Keep the screen on while captioning or while a summary is being written; the
+ * OS drops the lock whenever the tab hides. A summary of an hour-long meeting
+ * takes longer than a phone's auto-lock delay, and a locked phone drops the
+ * request.
+ */
 function useWakeLock(active: boolean): void {
   useEffect(() => {
     if (!active || !('wakeLock' in navigator)) return undefined;
@@ -605,6 +613,9 @@ export function MobileApp() {
   const [summaryOpen, setSummaryOpen] = useState(false);
   // The quick first pass, shown while the full report is still being written.
   const [pendingBrief, setPendingBrief] = useState<string | null>(null);
+  // Stays on screen until the user retries or dismisses it; a toast would be gone
+  // before a user who looked away could read it.
+  const [summaryError, setSummaryError] = useState<string | null>(null);
   // Monotonic start token: pressing Stop mid-startup cancels any pending
   // fallback provider attempt so Stop never revives capture.
   const startRunRef = useRef(0);
@@ -624,7 +635,7 @@ export function MobileApp() {
   const hasOtherKey = Boolean(keys[otherProvider]);
   const error = running || starting ? (provider === 'gemini' ? gemini.error : openai.error) : null;
   const lastError = fatalError ?? (provider === 'gemini' ? gemini.error : openai.error);
-  useWakeLock(running);
+  useWakeLock(running || summarizing);
 
   // Track browser online/offline state so the user immediately sees network drops.
   useEffect(() => {
@@ -699,6 +710,7 @@ export function MobileApp() {
   const start = async (preferredOverride?: DeviceKeyProvider) => {
     // A new meeting makes a summary of the previous text stale: stop paying for it.
     summaryRun.cancel();
+    setSummaryError(null);
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       setFatalError('network');
       return;
@@ -790,21 +802,34 @@ export function MobileApp() {
       setNotice('無法複製，請改用「下載」或「分享」。');
     }
   };
-  const downloadTxt = (withSummary?: string) => {
-    const raw = fullText();
-    if (!raw) return;
-    const content = withSummary?.trim()
-      ? `=== 會議精準摘要 ===\n${withSummary.trim()}\n\n=== 完整逐字稿 ===\n${raw}`
-      : raw;
-    const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `captions-${stamp}.txt`;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setNotice(withSummary ? '已下載摘要＋完整逐字稿' : '已下載文字檔');
+  const reportText = (withSummary: boolean) => {
+    const state = captionStore.getState();
+    return buildReportText({
+      segments: state.segments,
+      translations: state.translations,
+      sessionStartMs: state.sessionStartMs,
+      bilingual,
+      summary: withSummary ? summaryResult?.summary : undefined,
+      summaryIncomplete: withSummary && summaryResult?.truncated === true,
+    });
+  };
+  const downloadTxt = async () => {
+    const withSummary = Boolean(summaryResult?.summary);
+    const text = reportText(withSummary);
+    if (!text) return;
+    try {
+      const outcome = await saveReportFile(text, reportFileName(new Date(), withSummary));
+      if (outcome === 'cancelled') return;
+      setNotice(
+        outcome === 'shared'
+          ? '已交給系統儲存或分享'
+          : withSummary
+            ? '已送出下載：摘要＋完整逐字稿'
+            : '已送出下載：完整逐字稿（尚未產生摘要）',
+      );
+    } catch {
+      setNotice('無法下載，請改用「複製全文」或「分享」。');
+    }
   };
   const summarize = async () => {
     const state = captionStore.getState();
@@ -814,16 +839,29 @@ export function MobileApp() {
       state.sessionStartMs,
     );
     if (!transcript) return;
-    setNotice('正在生成精準摘要，通常一分鐘內完成；請保持此畫面開啟');
+    setSummaryError(null);
+    if (navigator.onLine === false) {
+      setSummaryError('目前沒有網路連線，無法產生摘要。逐字稿仍保留在這支手機上，連上網路後再試。');
+      return;
+    }
+    setNotice('正在產生摘要，請保持此畫面開啟');
     setPendingBrief(null);
     try {
       const result = await summaryRun.start((signal) =>
-        summarizeMeetingInTwoPasses({
-          transcript,
-          preferredProvider: provider,
-          signal,
-          onBrief: setPendingBrief,
-        }),
+        retryOnceAfterHidden(
+          () =>
+            summarizeMeetingInTwoPasses({
+              transcript,
+              preferredProvider: provider,
+              signal,
+              onBrief: setPendingBrief,
+            }),
+          {
+            signal,
+            shouldRetry: (error) => error instanceof SummaryRequestError && error.retryable,
+            onRetry: () => setNotice('畫面剛才離開，連線被中斷；正在重新產生摘要…'),
+          },
+        ),
       );
       if (result === 'cancelled') {
         setNotice('已取消摘要');
@@ -836,10 +874,12 @@ export function MobileApp() {
           ? '模型在結尾前停止，摘要不完整，建議再產生一次'
           : result.fallbackUsed
             ? `已自動改由 ${result.provider === 'gemini' ? 'Gemini' : 'OpenAI'} 完成摘要`
-            : '已產生會議精準摘要',
+            : '已產生會議摘要',
       );
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : '摘要生成失敗，請稍後再試。');
+      setNotice(null);
+      const reason = err instanceof Error ? err.message : '摘要產生失敗。';
+      setSummaryError(`${reason} 逐字稿仍保留在畫面上，可以直接重試或先下載。`);
     } finally {
       setPendingBrief(null);
     }
@@ -855,11 +895,7 @@ export function MobileApp() {
   };
   const share = async () => {
     try {
-      const raw = fullText();
-      const text = summaryResult?.summary
-        ? `=== 會議精準摘要 ===\n${summaryResult.summary}\n\n=== 完整逐字稿 ===\n${raw}`
-        : raw;
-      await navigator.share({ text });
+      await navigator.share({ text: reportText(Boolean(summaryResult?.summary)) });
     } catch {
       /* user dismissed the share sheet */
     }
@@ -871,6 +907,7 @@ export function MobileApp() {
       captionStore.getState().clear();
       setSummaryResult(null);
       setSummaryOpen(false);
+      setSummaryError(null);
       setNotice(null);
     }
   };
@@ -968,7 +1005,7 @@ export function MobileApp() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => downloadTxt(summaryResult.summary)}
+                    onClick={() => void downloadTxt()}
                     data-testid="m-download-report"
                   >
                     下載報告
@@ -980,6 +1017,26 @@ export function MobileApp() {
               </header>
               <pre className="m-summary-body">{summaryResult.summary}</pre>
             </section>
+          )}
+          {summaryError && !summarizing && (
+            <div className="m-alert m-summary-error" role="alert" data-testid="m-summary-error">
+              <span>{summaryError}</span>
+              <span className="m-alert-actions">
+                {!running && hasText && (
+                  <button
+                    type="button"
+                    className="m-switch-btn"
+                    onClick={() => void summarize()}
+                    data-testid="m-retry-summary"
+                  >
+                    重試
+                  </button>
+                )}
+                <button type="button" className="m-quiet" onClick={() => setSummaryError(null)}>
+                  關閉
+                </button>
+              </span>
+            </div>
           )}
           <Reader running={running} fontStep={fontStep} />
         </>
@@ -1026,11 +1083,7 @@ export function MobileApp() {
               <button type="button" onClick={() => void copy()} data-testid="m-copy">
                 複製全文
               </button>
-              <button
-                type="button"
-                onClick={() => downloadTxt(summaryResult?.summary)}
-                data-testid="m-download"
-              >
+              <button type="button" onClick={() => void downloadTxt()} data-testid="m-download">
                 下載
               </button>
               <button
@@ -1046,10 +1099,12 @@ export function MobileApp() {
                 data-testid="m-summarize"
               >
                 {summarizing
-                  ? `摘要中 ${summaryRun.elapsedSec} 秒…`
+                  ? `摘要中 ${summaryRun.elapsedSec} 秒`
                   : summaryResult
-                    ? '✦ 摘要'
-                    : '✦ 精準摘要'}
+                    ? summaryOpen
+                      ? '重新摘要'
+                      : '✦ 看摘要'
+                    : '✦ 產生摘要'}
               </button>
               {summarizing && (
                 <button
@@ -1058,7 +1113,7 @@ export function MobileApp() {
                   onClick={summaryRun.cancel}
                   data-testid="m-cancel-summary"
                 >
-                  取消摘要
+                  取消
                 </button>
               )}
               {canShare && (

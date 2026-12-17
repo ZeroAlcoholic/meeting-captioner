@@ -40,6 +40,8 @@ export async function downloadArchivedTranslation(
   return true;
 }
 
+const OBJECT_URL_LIFETIME_MS = 60_000;
+
 /**
  * Trigger a browser download for an in-memory blob. Standard Blob + anchor +
  * click + revoke pattern. The anchor is appended to document.body before the
@@ -56,7 +58,8 @@ export function triggerDownload(body: string | Blob, filename: string, mime: str
   document.body.appendChild(anchor);
   anchor.click();
   document.body.removeChild(anchor);
-  // Release the object URL on the next tick so the click has time to be
-  // dispatched. Some browsers revoke too eagerly otherwise.
-  setTimeout(() => URL.revokeObjectURL(url), 0);
+  // The URL must outlive the click by a wide margin: Safari on a phone first
+  // asks the user whether to download and only then reads the blob, so a URL
+  // revoked on the next tick gives an empty or failed download there.
+  setTimeout(() => URL.revokeObjectURL(url), OBJECT_URL_LIFETIME_MS);
 }

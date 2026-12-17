@@ -113,6 +113,27 @@ describe('requestMeetingSummary', () => {
     await expect(requestMeetingSummary({ transcript: '[00:01] Test' })).rejects.toThrow(/金鑰/);
   });
 
+  it('tells a provider that could not be reached apart from an empty answer', async () => {
+    installServiceFetch(
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ error: 'Gemini summary upstream unreachable' }), {
+          status: 502,
+        }),
+      ) as unknown as typeof fetch,
+    );
+    await expect(requestMeetingSummary({ transcript: '[00:01] Test' })).rejects.toThrow(/網路/);
+    installServiceFetch(
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ error: 'Gemini returned no summary (empty)' }), {
+          status: 502,
+        }),
+      ) as unknown as typeof fetch,
+    );
+    await expect(requestMeetingSummary({ transcript: '[00:01] Test' })).rejects.toThrow(
+      /沒有回傳內容/,
+    );
+  });
+
   it('carries the truncated flag from the service', async () => {
     installServiceFetch(
       vi.fn().mockResolvedValue(
