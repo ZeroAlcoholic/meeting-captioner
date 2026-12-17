@@ -7,6 +7,7 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
+import { AWAITING_CONTENT_MESSAGE } from '../providers/translation-readiness.js';
 import { useGeminiLive } from '../providers/use-gemini-live.js';
 import { useOpenAIRealtime } from '../providers/use-openai-realtime.js';
 import { resumeCaptureContext } from '../providers/audio-engine.js';
@@ -186,18 +187,22 @@ function LiveLine({ bilingual }: { bilingual: boolean }) {
   );
 }
 
-function statusLabel(
+export function statusLabel(
   running: boolean,
   transport: string,
   audio: string,
   offline: boolean,
+  awaitingContent: boolean,
 ): [string, string] {
   if (!running) return ['idle', '未開始'];
   if (offline) return ['bad', '無網路連線'];
   if (audio === 'requesting_permission') return ['wait', '請允許麥克風'];
   if (audio === 'failed' || audio === 'no_audio_track') return ['bad', '收不到麥克風'];
   if (audio === 'degraded') return ['wait', '收音已暫停'];
-  if (transport === 'reconnecting') return ['wait', '重新連線中'];
+  // After a reconnect the link is up before anyone speaks again. Saying
+  // "reconnecting" through a quiet stretch reads as a fault that is not there.
+  if (transport === 'reconnecting')
+    return awaitingContent ? ['ok', '已連線，等待字幕'] : ['wait', '重新連線中'];
   if (transport === 'failed' || transport === 'api_error') return ['bad', '連線中斷，重試中'];
   if (audio === 'silence_detected') return ['ok', '現場安靜中'];
   if (transport === 'connected') return ['ok', '聆聽中'];
@@ -926,7 +931,13 @@ export function MobileApp() {
     }
   };
 
-  const [tone, label] = statusLabel(running, transport, audio, offline);
+  const [tone, label] = statusLabel(
+    running,
+    transport,
+    audio,
+    offline,
+    transportHealth.message === AWAITING_CONTENT_MESSAGE,
+  );
   const canShare = typeof navigator.share === 'function';
   const showResumeAudio =
     running && audio === 'degraded' && audioHealth.reason === 'context_suspended';

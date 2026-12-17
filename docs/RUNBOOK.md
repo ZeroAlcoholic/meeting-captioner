@@ -116,7 +116,8 @@ Windows／Node 22+ 的日常入口為 `pnpm service:start`（或根目錄
 - Both release launchers accept primary-only, audio-only and Gemini-only
   environments; no-key environments fail before starting the server.
 - Gemini uses v1beta token mint and constrained WebSocket together; its model
-  remains `gemini-3.5-live-translate-preview`.
+  is `gemini-4-live-translate` by default (`gemini-3.5-live-translate-preview`
+  is still accepted).
 
 Current-network real-audio checks passed through OpenAI WebRTC/WS, Gemini and an
 audio-only-key process, with synthetic English. Pause/resume, provider switching,

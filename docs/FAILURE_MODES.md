@@ -50,7 +50,7 @@ W03.4（LOCAL 已驗）：恢復握手後維持 reconnecting，當前非空原�
 - OpenAI 翻譯保留既有同 key WebRTC → WebSocket 與有授權拒絕證據才探測 alternate key 的順序；在可用路徑耗盡後才將最終握手拒絕寫入故障 scope。alternate WebSocket 若是網路失敗，不得重新拋出第一把 key 的 auth 錯誤來永久封鎖整個服務。SDP 的 429 保留 Retry-After；未知 WebSocket 關線不能單獨當成 auth 證據。
 - Gemini 本機 worklet／音訊圖初始化的暫時失敗以 normalized `recoveryFailure.layer: audio` 表示，不寫入 cloud gate。App 僅對符合目前 provider 的本機故障設定 `sourceRetryOnly`，由既有 meeting scheduler 重試所選服務，不能自動跨廠；該服務仍須遵守自己的冷卻／永久拒絕限制。這不等於把所有 degraded 都封鎖，也不把暫時初始化失敗改成永久無法恢復。權限拒絕、來源 ended 等需人工處理的音源失敗仍沿原音源政策。
 - Retry-After 秒數或 HTTP-date 在收到時轉為 monotonic deadline；缺少或無效值使用 15 秒冷卻。期限保留於同一頁面的 provider／session 重建、Stop／Start 與人工重試之間，包含預熱 token 的使用；不宣稱重新載入頁面後仍保留。較晚的 network 錯誤不能蓋掉永久拒絕或縮短既有冷卻。超長期限保留完整值，單次瀏覽器計時器上限為 2^31−1 ms，到點重新確認期限。
-- 翻譯沿用每次網路嘗試 12 秒總期限。純字幕 OpenAI 沿用 30 秒總握手期限（含既有一次 alternate key 探測），Gemini mint 加 setup 共用 15 秒；使用者授權與本機音訊初始化另計。Stop／Pause 撤銷恢復意圖，過期 attempt 不得建立新連線或更新故障 scope。連線恢復並不代表期間音訊或字幕已補回。
+- 翻譯沿用每次網路嘗試 12 秒總期限。純字幕 OpenAI 沿用 30 秒總握手期限（含既有一次 alternate key 探測），Gemini mint 加 setup 共用 15 秒；使用者授權與本機音訊初始化另計。Stop／Pause 撤銷恢復意圖，過期 attempt 不得建立新連線或更新故障 scope。連線恢復並不代表期間音訊或字幕已補回；例外是 Gemini 即時翻譯，它會補送最近 30 秒內的聲音（DECISIONS D22）。
 - 本機單元已涵蓋 HTTP 分類、冷卻保留、預熱不能繞過拒絕、純字幕就緒前後協定錯誤、翻譯執行中協定拒絕、最終握手分類、同廠音訊初始化重試及期限取消。受控 App 測試另驗首次 worklet 建立失敗後仍由 Gemini 恢復，未建立 OpenAI peer。最新同輪 Chrome 39 案與 970 單元通過，正式 bundle native 35 案已驗，證據及範圍見 W03.1 主清單；本段不代表整體驗收或真實雲端／硬體驗收完成。
 
 ## 2026-10-12 交接與本機保存修復
@@ -141,16 +141,18 @@ These map to the `HealthEvent.state` enum in `packages/contracts`.
 
 ## Degradation Rules (must hold at all times)
 
-| Trigger                                                     | Required behavior                                                                      |
-| ----------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| Translated audio fails                                      | Keep translated text                                                                   |
-| Translation fails                                           | Keep source transcript                                                                 |
-| Summary fails                                               | Keep captions                                                                          |
-| Phone summary request dropped (screen locked, app switched) | Retry once when the page is back; otherwise a lasting error with 重試, transcript kept |
-| Online fails                                                | Allow offline or retry                                                                 |
-| Offline fails                                               | Allow online or retry                                                                  |
-| Audio source ends                                           | Keep transcript, show restart UI                                                       |
-| Provider switch                                             | Do not clear transcript unless user requests                                           |
+| Trigger                                                     | Required behavior                                                                                                                                     |
+| ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Translated audio fails                                      | Keep translated text                                                                                                                                  |
+| Translation fails                                           | Keep source transcript                                                                                                                                |
+| Summary fails                                               | Keep captions                                                                                                                                         |
+| Phone summary request dropped (screen locked, app switched) | Retry once when the page is back; otherwise a lasting error with 重試, transcript kept                                                                |
+| Gemini live session drops, rotates or stops answering       | Reconnect and resend the audio captured since 1.5 seconds before the last caption (30 s kept in memory); status returns to connected at the handshake |
+| Room noise with nobody speaking                             | Not a fault: no reconnect, status stays 聆聽中                                                                                                        |
+| Online fails                                                | Allow offline or retry                                                                                                                                |
+| Offline fails                                               | Allow online or retry                                                                                                                                 |
+| Audio source ends                                           | Keep transcript, show restart UI                                                                                                                      |
+| Provider switch                                             | Do not clear transcript unless user requests                                                                                                          |
 
 The caption path **never** waits on summary, model load, persistence, or
 animation. See [`CLAUDE.md`](../CLAUDE.md) §"Caption Path Is Sacred".
@@ -168,7 +170,8 @@ Both online backends now follow the same three-tier "never go dark" model:
      **make-before-break** (new peer built over the same mic stream, then
      swapped) so it costs **zero caption gap** and never re-acquires the mic.
    - _Gemini:_ WS `onclose` AND a **receive-side wedge detector** (no
-     serverContent > 30 s while audio active) trigger a session-resuming
+     serverContent > 30 s while someone is speaking, judged against the room's
+     own noise floor) trigger a session-resuming
      reconnect; reconnect retries **forever** with a capped backoff.
 2. **Surface `failed` while still retrying** — after the fast retries are
    exhausted, transport health flips to `failed` (auto-retry continues in the

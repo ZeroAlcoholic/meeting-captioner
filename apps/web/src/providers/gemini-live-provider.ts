@@ -21,6 +21,8 @@ import {
   type ResampleState,
 } from './audio-engine.js';
 import { monitorCaptureHealth } from './capture-health.js';
+import { OutboundAudio } from './outbound-audio.js';
+import { SpeechEvidence } from './speech-evidence.js';
 import { WarmTokenCache } from './token-prewarm.js';
 import { serviceFetch } from './service-fetch.js';
 import {
@@ -62,7 +64,13 @@ const GEMINI_WS_BASE =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained';
 
 const PROVIDER = 'gemini-live';
-const GEMINI_TRANSLATE_MODEL = 'models/gemini-3.5-live-translate-preview';
+// The dedicated translate models this provider's setup message is written for.
+// The first is the default; the previous one stays accepted so a deployment
+// that still names it keeps working.
+const GEMINI_TRANSLATE_MODELS: readonly string[] = [
+  'models/gemini-4-live-translate',
+  'models/gemini-3.5-live-translate-preview',
+];
 
 // Sentinel for "the setup handshake was torn down on purpose" (Stop / restart
 // before setupComplete). It travels the same rejection path as a real setup
@@ -85,7 +93,6 @@ class SetupAbortedError extends Error {
 // self-heal a silent upstream wedge instead of leaving the operator staring at
 // a frozen board.
 const STALE_DATA_THRESHOLD_MS = 30_000;
-const STALE_AUDIO_EVIDENCE_SAMPLES = 100; // 100 × 100 ms level ticks ≈ 10 s of speech
 const STALE_AUDIO_ACTIVE_DB_BY_MIC: Record<'meeting' | 'close' | 'far' | 'off', number> = {
   meeting: -48,
   close: -40,
@@ -99,6 +106,38 @@ const STALE_AUDIO_ACTIVE_DB_BY_MIC: Record<'meeting' | 'close' | 'far' | 'off', 
 // cross-model failover to hand off from. Instead we retry FOREVER with a capped
 // backoff — auto-heal never stops.
 const RECONNECT_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000];
+
+// A caption seen at time T covers speech up to roughly a second before T, so a
+// new link resends from a little earlier: a word may repeat, none goes missing.
+const RESEND_OVERLAP_MS = 1_500;
+
+// Catch-up after a reconnect must not fill the socket. Each captured frame
+// always lets one queued frame out, which is real-time speed; more than that
+// goes only while less than this is waiting in the socket. A slow uplink then
+// sets the catch-up pace, and the larger backpressure guard keeps meaning what
+// it did: a link that cannot even carry live audio.
+const CATCH_UP_WATERMARK_BYTES = 128_000;
+const CAUGHT_UP_WITHIN_MS = 500;
+
+// The service ends every connection after about ten minutes. The older model
+// announces it (GoAway) and the cut-over is prepared in advance. The newer one
+// closes without notice; that is left to the ordinary reconnect, which resends
+// the audio from the gap. Rotating early on our own clock was tried and gave
+// no better result in live runs.
+
+// Safety net under the speech test. Speech whose pauses stay shallow (heavy
+// reverberation, automatic gain, music under a voice) can look like steady
+// noise, and a stuck session would then never be noticed. So a long stretch
+// that is merely loud and caption-free still gets its session replaced, with
+// the wait doubling each time until a caption arrives: rare, and nothing said
+// is lost because the audio is resent. It is optional work: if the next token
+// cannot be had, the session that is working stays.
+// Short enough that the cut-over happens as soon as the next token is ready.
+const LINK_CHECK_GRACE = '14s';
+
+const QUIET_LINK_CHECK_MS = 90_000;
+const QUIET_LINK_CHECK_MAX_MS = 15 * 60_000;
+const QUIET_LINK_LOUD_TICKS = 100; // 100 × 100 ms level ticks ≈ 10 s above the fixed threshold
 
 // A pending handshake must not be cancelled by a shorter failover clock.
 // Only completed failed attempts emit 'failed'; the coordinator owns outage budgets.
@@ -168,7 +207,7 @@ function translateTargetCode(langPair: string): string {
 }
 
 function assertTranslateModel(model: string): void {
-  if (model !== GEMINI_TRANSLATE_MODEL) {
+  if (!GEMINI_TRANSLATE_MODELS.includes(model)) {
     throw recoveryError('unsupported', 'gemini', 'translation', 'Unsupported Gemini model');
   }
 }
@@ -303,11 +342,27 @@ export class GeminiLiveProvider implements CaptionProvider {
 
   // Receive-side wedge detector state. `lastServerContentAt === 0` means the
   // detector is DISABLED (not connected yet / between reconnects); it arms on
-  // setupComplete and re-arms on caption progress. audioActiveSamplesSince
-  // Content accumulates level-poll ticks above the mic-distance threshold and
-  // resets whenever caption text proves the upstream is progressing.
+  // setupComplete and re-arms on caption progress. `speech` holds the recent
+  // evidence that someone is talking and starts over whenever caption text
+  // proves the upstream is progressing.
   private lastServerContentAt = 0;
-  private audioActiveSamplesSinceContent = 0;
+  private readonly speech: SpeechEvidence;
+
+  // Audio stays queued here until it is sent, and for a while after, so a
+  // reconnect can resend what the old link never turned into captions.
+  private readonly outbound = new OutboundAudio();
+  /** performance.now() of the last caption that counts as the service keeping up; 0 before one. */
+  private lastCaptionAt = 0;
+  /** Resending never reaches back past this: the old session answered until then. */
+  private resendFloorAt = 0;
+  // Captions that arrive while a backlog is being worked through describe old
+  // audio. They say nothing about how far the service has got, so they do not
+  // move the resend point until the backlog has gone out and the service has
+  // had as long again to work through it.
+  private captionsCurrentAt = 0;
+  private backlogMs = 0;
+  private loudTicksSinceCaption = 0;
+  private quietLinkCheckMs = QUIET_LINK_CHECK_MS;
 
   // Session-resumption handle (lets a reconnect continue the same Gemini
   // session across the ~10-min connection / GoAway boundaries in a long meeting).
@@ -354,6 +409,7 @@ export class GeminiLiveProvider implements CaptionProvider {
   ) {
     this.mic = mic ?? new MicrophoneAudioProvider(micDistance);
     this.langs = langCodes(langPair);
+    this.speech = new SpeechEvidence({ absoluteDb: STALE_AUDIO_ACTIVE_DB_BY_MIC[micDistance] });
   }
 
   get status(): ProviderStatus {
@@ -484,6 +540,13 @@ export class GeminiLiveProvider implements CaptionProvider {
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
     try {
+      // Anything still queued (a stop just after a reconnect) goes first: the
+      // end-of-stream mark must follow the last thing said.
+      if (this.setupReady)
+        this.outbound.drain((payload) => {
+          ws.send(payload);
+          return true;
+        }, Number.POSITIVE_INFINITY);
       ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
       return true;
     } catch {
@@ -622,6 +685,8 @@ export class GeminiLiveProvider implements CaptionProvider {
           );
           if (!setupReady) fail(failure);
           else {
+            // The planned rotation belongs to the session that just failed.
+            this.cancelRotation();
             this.ws = null;
             this.setupReady = false;
             ws.close();
@@ -735,12 +800,17 @@ export class GeminiLiveProvider implements CaptionProvider {
     // Only actual caption progress resets the wedge detector. Resumption/control
     // frames can continue arriving even while translation is stuck.
     if (
-      this.lastServerContentAt > 0 &&
-      (msg.serverContent?.inputTranscription?.text?.trim() ||
-        msg.serverContent?.outputTranscription?.text?.trim())
+      msg.serverContent?.inputTranscription?.text?.trim() ||
+      msg.serverContent?.outputTranscription?.text?.trim()
     ) {
-      this.lastServerContentAt = Date.now();
-      this.audioActiveSamplesSinceContent = 0;
+      const heardAt = performance.now();
+      if (heardAt >= this.captionsCurrentAt) this.lastCaptionAt = heardAt;
+      this.loudTicksSinceCaption = 0;
+      this.quietLinkCheckMs = QUIET_LINK_CHECK_MS;
+      if (this.lastServerContentAt > 0) {
+        this.lastServerContentAt = Date.now();
+        this.speech.clear();
+      }
     }
     if (msg.setupComplete !== undefined) {
       const message = this.freshSessionFallback
@@ -750,7 +820,13 @@ export class GeminiLiveProvider implements CaptionProvider {
       this.freshSessionFallback = false;
       this.reconnectAttempts = 0;
       this.lastServerContentAt = Date.now();
-      this.audioActiveSamplesSinceContent = 0;
+      this.speech.clear();
+      this.loudTicksSinceCaption = 0;
+      // On a first connect nothing is queued yet and this does nothing.
+      this.outbound.rewind(Math.max(this.lastCaptionAt, this.resendFloorAt) - RESEND_OVERLAP_MS);
+      this.resendFloorAt = 0;
+      this.backlogMs = this.outbound.pendingMs;
+      this.captionsCurrentAt = this.outbound.pending > 0 ? Number.POSITIVE_INFINITY : 0;
       // State is committed before subscribers can Stop or replace this session.
       this.emitHealth('transport', 'connected', message);
       return;
@@ -941,8 +1017,13 @@ export class GeminiLiveProvider implements CaptionProvider {
     this.attempt?.cancel(new SetupAbortedError());
   }
 
-  private prepareRotation(timeLeft?: string): void {
-    if (this._status !== 'running' || !this.ws || this.rotation) return;
+  /**
+   * `optional` is a replacement nobody announced: it happens only with the next
+   * token in hand, and is dropped otherwise so the working session is kept.
+   */
+  private prepareRotation(timeLeft?: string, optional = false): void {
+    // Only a session that is up can be rotated; a handshake in flight is left alone.
+    if (this._status !== 'running' || !this.ws || !this.setupReady || this.rotation) return;
     const generation = this.generation;
     const seconds = timeLeft?.match(/^(\d+(?:\.\d+)?)s$/);
     // Reserve the 12s recovery budget + 2s margin within the announced grace period.
@@ -957,14 +1038,20 @@ export class GeminiLiveProvider implements CaptionProvider {
     const rotate = () => {
       if (this.rotation !== rotation || !this.isCurrentGeneration(generation)) return;
       this.cancelRotation();
+      if (optional && !prepared) return;
+      // An announced rotation leaves a session that was answering until now:
+      // only what is captured from here on can be missing on the next one.
+      if (!optional) this.resendFloorAt = performance.now();
       this.retireSocket();
-      if (!this.isCurrentGeneration(generation)) return;
-      this.emitHealth('transport', 'reconnecting', 'Gemini session rotating (GoAway)');
       if (!this.isCurrentGeneration(generation)) return;
       if (!prepared) {
         this.scheduleReconnect();
         return;
       }
+      // With the next token in hand the cut-over takes about half a second and
+      // the audio from it is resent, so it is not announced as a reconnect: a
+      // status that flips every few minutes reads as a fault. A cut-over that
+      // then fails is reported by the retry path like any other failure.
       this.reconnectInFlight = true;
       void this.connectAttempt(generation, prepared).then(
         () => {
@@ -992,6 +1079,7 @@ export class GeminiLiveProvider implements CaptionProvider {
       })
       .catch(() => {
         // The old socket remains useful; the deadline owns eventual recovery.
+        if (optional && this.rotation === rotation) this.cancelRotation();
       })
       .finally(() => this.finishAttempt(preparation));
   }
@@ -1102,18 +1190,34 @@ export class GeminiLiveProvider implements CaptionProvider {
       this.workletNode.port.onmessage = (ev: MessageEvent<ArrayBuffer>) => {
         if (!this.isCurrentGeneration(generation)) return;
         captureHealth.frame(ev.data.byteLength / 4);
-        if (
-          !this.isCurrentGeneration(generation) ||
-          !this.setupReady ||
-          !this.ws ||
-          this.ws.readyState !== WebSocket.OPEN
-        )
-          return;
+        if (!this.isCurrentGeneration(generation)) return;
+        const rawSamples = new Float32Array(ev.data);
+        const samples =
+          ctx.sampleRate > 16_000
+            ? resamplePcm(rawSamples, ctx.sampleRate, targetSampleRate, resampleState)
+            : rawSamples;
+        if (samples.length === 0) return;
+        // Every captured frame is queued, link or no link: what is said during
+        // a reconnect is sent once the new session is ready.
+        this.outbound.push(
+          JSON.stringify({
+            realtimeInput: {
+              audio: {
+                data: arrayBufferToBase64(floatTo16BitPCM(samples)),
+                mimeType: `audio/pcm;rate=${targetSampleRate}`,
+              },
+            },
+          }),
+          performance.now(),
+        );
+        const ws = this.ws;
+        if (!this.setupReady || !ws || ws.readyState !== WebSocket.OPEN) return;
         // Backpressure guard (mirrors OfflineSTTProvider): a stalled-but-OPEN
         // socket would otherwise grow the browser send buffer without bound
-        // over a long meeting. Drop frames above the threshold, surface the
-        // symptom, and force a reconnect on sustained backpressure.
-        if (this.ws.bufferedAmount > GeminiLiveProvider.WS_BACKPRESSURE_THRESHOLD) {
+        // over a long meeting. Hold frames above the threshold (the queue keeps
+        // them for a bounded time), surface the symptom, and force a reconnect
+        // on sustained backpressure.
+        if (ws.bufferedAmount > GeminiLiveProvider.WS_BACKPRESSURE_THRESHOLD) {
           this.wsBackpressureDropCount += 1;
           this.wsBackpressureConsecutiveDrops += 1;
           if (
@@ -1123,7 +1227,7 @@ export class GeminiLiveProvider implements CaptionProvider {
             this.emitHealth(
               'transport',
               'degraded',
-              `Gemini link slow — ${this.wsBackpressureDropCount} audio frames dropped`,
+              `Gemini link slow — ${this.wsBackpressureDropCount} audio frames held back`,
             );
           }
           if (this.wsBackpressureConsecutiveDrops >= GeminiLiveProvider.WS_FORCE_RECONNECT_DROPS) {
@@ -1135,22 +1239,29 @@ export class GeminiLiveProvider implements CaptionProvider {
             this.wsBackpressureConsecutiveDrops = 0;
             this.forceReconnect();
           }
+          // What sits in the socket may never arrive: captions stop counting
+          // as progress until the queue has drained again.
+          this.backlogMs = Math.max(this.backlogMs, this.outbound.pendingMs);
+          this.captionsCurrentAt = Number.POSITIVE_INFINITY;
           return;
         }
         const resumingDelivery = this.wsBackpressureConsecutiveDrops > 0;
-        const rawSamples = new Float32Array(ev.data);
-        const samples =
-          ctx.sampleRate > 16_000
-            ? resamplePcm(rawSamples, ctx.sampleRate, targetSampleRate, resampleState)
-            : rawSamples;
-        if (samples.length === 0) return;
-        const pcm16 = floatTo16BitPCM(samples);
-        const b64 = arrayBufferToBase64(pcm16);
-        this.ws.send(
-          JSON.stringify({
-            realtimeInput: { audio: { data: b64, mimeType: `audio/pcm;rate=${targetSampleRate}` } },
-          }),
-        );
+        let catchingUp = false;
+        this.outbound.drain((payload) => {
+          if (catchingUp && ws.bufferedAmount > CATCH_UP_WATERMARK_BYTES) return false;
+          ws.send(payload);
+          catchingUp = true;
+          return true;
+        });
+        // Within half a second of live counts as caught up: on a slow uplink the
+        // last few frames can trail without ever reaching zero.
+        if (
+          this.captionsCurrentAt === Number.POSITIVE_INFINITY &&
+          this.outbound.pendingMs <= CAUGHT_UP_WITHIN_MS
+        ) {
+          this.captionsCurrentAt = performance.now() + this.backlogMs;
+          this.backlogMs = 0;
+        }
         this.wsBackpressureConsecutiveDrops = 0;
         if (resumingDelivery)
           this.emitHealth(
@@ -1181,7 +1292,6 @@ export class GeminiLiveProvider implements CaptionProvider {
     const buf = new Float32Array(analyser.fftSize);
     let peakDb = -60;
     let peakHoldUntil = 0;
-    const audioActiveDb = STALE_AUDIO_ACTIVE_DB_BY_MIC[this.micDistance];
     this.levelInterval = setInterval(() => {
       if (this._status !== 'running') return;
       analyser.getFloatTimeDomainData(buf);
@@ -1201,14 +1311,15 @@ export class GeminiLiveProvider implements CaptionProvider {
       // (not yet connected, or already reconnecting), so we skip it then.
       if (this.captureHealth && !this.captureHealth.healthy) {
         this.lastServerContentAt = now;
-        this.audioActiveSamplesSinceContent = 0;
-      } else if (rmsDb > audioActiveDb) this.audioActiveSamplesSinceContent += 1;
+        this.speech.clear();
+        this.loudTicksSinceCaption = 0;
+      } else {
+        this.speech.tick(rmsDb);
+        if (rmsDb > STALE_AUDIO_ACTIVE_DB_BY_MIC[this.micDistance]) this.loudTicksSinceCaption += 1;
+      }
       if (this.lastServerContentAt > 0) {
         const gap = now - this.lastServerContentAt;
-        if (
-          gap > STALE_DATA_THRESHOLD_MS &&
-          this.audioActiveSamplesSinceContent >= STALE_AUDIO_EVIDENCE_SAMPLES
-        ) {
+        if (gap > STALE_DATA_THRESHOLD_MS && this.speech.sufficient) {
           this.emitHealth(
             'transport',
             'degraded',
@@ -1224,8 +1335,19 @@ export class GeminiLiveProvider implements CaptionProvider {
           // Disarm until the reconnect re-arms via setupComplete, so this does
           // not double-fire during the reconnect window.
           this.lastServerContentAt = 0;
-          this.audioActiveSamplesSinceContent = 0;
+          this.speech.clear();
           this.forceReconnect();
+        } else if (
+          gap > this.quietLinkCheckMs &&
+          this.loudTicksSinceCaption >= QUIET_LINK_LOUD_TICKS
+        ) {
+          // Nothing shows that captions are missing, so this is neither reported
+          // as a stall nor done as a cold reconnect: the session is replaced the
+          // prepared way, and the level counter starts again for the new one.
+          this.quietLinkCheckMs = Math.min(QUIET_LINK_CHECK_MAX_MS, this.quietLinkCheckMs * 2);
+          this.loudTicksSinceCaption = 0;
+          this.lastServerContentAt = now;
+          this.prepareRotation(LINK_CHECK_GRACE, true);
         }
       }
 
@@ -1286,7 +1408,14 @@ export class GeminiLiveProvider implements CaptionProvider {
     this.freshSessionFallback = false;
     this.resumptionHandle = null;
     this.lastServerContentAt = 0;
-    this.audioActiveSamplesSinceContent = 0;
+    this.speech.clear();
+    this.outbound.clear();
+    this.lastCaptionAt = 0;
+    this.resendFloorAt = 0;
+    this.captionsCurrentAt = 0;
+    this.backlogMs = 0;
+    this.loudTicksSinceCaption = 0;
+    this.quietLinkCheckMs = QUIET_LINK_CHECK_MS;
     this.wsBackpressureDropCount = 0;
     this.wsBackpressureConsecutiveDrops = 0;
     this.stopCapture();

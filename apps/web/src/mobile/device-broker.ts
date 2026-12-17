@@ -37,7 +37,7 @@ import { getDeviceKeys } from './device-keys.js';
 const OPENAI_CLIENT_SECRETS_URL = 'https://api.openai.com/v1/realtime/translations/client_secrets';
 const GEMINI_AUTH_TOKENS_URL = 'https://generativelanguage.googleapis.com/v1beta/auth_tokens';
 /** Kept identical to the server allowlist (services/online/src/config.ts). */
-const GEMINI_LIVE_MODEL = 'models/gemini-3.5-live-translate-preview';
+const GEMINI_LIVE_MODEL = 'models/gemini-4-live-translate';
 const UPSTREAM_TIMEOUT_MS = 10_000;
 /** OpenAI translation sessions cap near 30 min; renew earlier (server default). */
 const SESSION_RENEW_MS = 25 * 60 * 1000;

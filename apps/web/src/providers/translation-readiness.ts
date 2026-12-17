@@ -1,5 +1,12 @@
 import type { HealthEvent } from '@meeting-audio/contracts';
 
+/**
+ * Carried by the held status after a reconnect whose handshake succeeded: the
+ * link is up, and only new captions are still awaited. A view can tell this
+ * apart from a link that is still down.
+ */
+export const AWAITING_CONTENT_MESSAGE = '連線已建立，等待新的字幕內容。';
+
 /** Content readiness for one provider owner; connection attempts and timers stay in the provider. */
 export function translationReadiness(waiting: boolean) {
   let connected: HealthEvent | null = null;
@@ -29,7 +36,7 @@ export function translationReadiness(waiting: boolean) {
           recoveryFailure: lastStall,
         };
       return waiting && connected
-        ? { ...event, state: 'reconnecting', message: '連線已建立，等待新的字幕內容。' }
+        ? { ...event, state: 'reconnecting', message: AWAITING_CONTENT_MESSAGE }
         : event;
     },
     content(text: string): HealthEvent | null {

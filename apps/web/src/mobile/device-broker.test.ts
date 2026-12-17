@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { deviceBrokerFetch } from './device-broker.js';
 import { __resetDeviceKeysForTests, getDeviceKeys, maskKey, setDeviceKey } from './device-keys.js';
-import { friendlyError, resolveStartOrder, transcriptText } from './MobileApp.js';
+import { friendlyError, resolveStartOrder, transcriptText, statusLabel } from './MobileApp.js';
 import type { CaptionSegment, CaptionTranslation } from '../store/caption-store.js';
 
 const OPENAI_KEY = 'sk-test-openai-device-key';
@@ -177,7 +177,7 @@ describe('device broker', () => {
     const res = await deviceBrokerFetch('/session/gemini', { method: 'POST', body: '{}' });
     expect(await res.json()).toEqual({
       token: 'auth_tokens/xyz',
-      model: 'models/gemini-3.5-live-translate-preview',
+      model: 'models/gemini-4-live-translate',
     });
     const [url, init] = upstream.mock.calls[0]!;
     expect(url).toBe('https://generativelanguage.googleapis.com/v1beta/auth_tokens');
@@ -608,5 +608,28 @@ describe('resolveStartOrder', () => {
     ]);
     expect(resolveStartOrder('openai', { gemini: GEMINI_KEY })).toEqual(['gemini']);
     expect(resolveStartOrder('gemini', {})).toEqual([]);
+  });
+});
+
+describe('statusLabel', () => {
+  it('says reconnecting only while the link is down', () => {
+    expect(statusLabel(true, 'reconnecting', 'connected', false, false)).toEqual([
+      'wait',
+      '重新連線中',
+    ]);
+  });
+
+  it('says connected once the link is back, even before new captions', () => {
+    expect(statusLabel(true, 'reconnecting', 'connected', false, true)).toEqual([
+      'ok',
+      '已連線，等待字幕',
+    ]);
+  });
+
+  it('keeps a real fault above the waiting-for-captions note', () => {
+    expect(statusLabel(true, 'reconnecting', 'connected', true, true)[1]).toBe('無網路連線');
+    expect(statusLabel(true, 'reconnecting', 'failed', false, true)[1]).toBe('收不到麥克風');
+    expect(statusLabel(true, 'failed', 'connected', false, true)[1]).toBe('連線中斷，重試中');
+    expect(statusLabel(false, 'reconnecting', 'connected', false, true)[1]).toBe('未開始');
   });
 });

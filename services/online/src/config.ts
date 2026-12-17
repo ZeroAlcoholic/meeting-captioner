@@ -65,8 +65,8 @@ const ConfigSchema = z.object({
    * The `models/` prefix is added by the token route.
    */
   GEMINI_LIVE_MODEL: z
-    .enum(['gemini-3.5-live-translate-preview'])
-    .default('gemini-3.5-live-translate-preview'),
+    .enum(['gemini-4-live-translate', 'gemini-3.5-live-translate-preview'])
+    .default('gemini-4-live-translate'),
   // Hard cap on the upstream OpenAI client_secrets fetch. Above this we 504 the caller
   // rather than letting the browser hang on a stalled WebRTC bring-up.
   OPENAI_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),

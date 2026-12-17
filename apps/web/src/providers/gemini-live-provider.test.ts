@@ -383,12 +383,17 @@ function makeFakeAudioContextClass() {
   } as unknown as typeof AudioContext;
 }
 
-/** Mic that always returns an ACTIVE level (≈ -26 dB ≫ the -48 dB threshold). */
-function makeActiveMic(): AudioSource {
-  const buf = new Float32Array(2048).fill(0.05);
+/**
+ * Mic that sounds like someone speaking: words at ≈ -26 dB with short gaps
+ * down at the room's level. `steady` gives the same loudness with no gaps,
+ * which is what a noisy room with nobody speaking looks like.
+ */
+function makeActiveMic(steady = false): AudioSource {
+  let reads = 0;
   const analyser = {
     fftSize: 2048,
-    getFloatTimeDomainData: (out: Float32Array) => out.set(buf),
+    getFloatTimeDomainData: (out: Float32Array) =>
+      out.fill(steady || reads++ % 6 < 4 ? 0.05 : 0.0005),
   } as unknown as AnalyserNode;
   return {
     analyser,
@@ -427,7 +432,7 @@ describe('GeminiLiveProvider — reconnect + wedge detection (#16)', () => {
     vi.restoreAllMocks();
   });
 
-  function makeHarness() {
+  function makeHarness(mic: AudioSource = makeActiveMic()) {
     const transcripts: TranscriptEvent[] = [];
     const translations: TranslationEvent[] = [];
     const health: HealthEvent[] = [];
@@ -441,14 +446,14 @@ describe('GeminiLiveProvider — reconnect + wedge detection (#16)', () => {
     const provider = new GeminiLiveProvider(
       'http://localhost/session/gemini',
       handlers,
-      makeActiveMic(),
+      mic,
       'en→zh-TW',
       'meeting',
     );
     return { provider, transcripts, translations, health, audioLevels };
   }
 
-  it('reports even one dropped frame and transport recovery without claiming content recovery', async () => {
+  it('reports a slow link at the first held frame, then sends the held audio in order', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => tokenResponse()),
@@ -466,7 +471,7 @@ describe('GeminiLiveProvider — reconnect + wedge detection (#16)', () => {
       expect.objectContaining({
         component: 'transport',
         state: 'degraded',
-        message: expect.stringContaining('audio frames dropped'),
+        message: expect.stringContaining('audio frames held back'),
       }),
     );
     for (let i = 0; i < 8; i++) push();
@@ -474,7 +479,8 @@ describe('GeminiLiveProvider — reconnect + wedge detection (#16)', () => {
     expect(socket.sent).toHaveLength(1); // setup only
     socket.bufferedAmount = 0;
     push();
-    expect(socket.sent).toHaveLength(2);
+    // Nothing was thrown away: the nine held frames go out ahead of the new one.
+    expect(socket.sent).toHaveLength(11);
     expect(health.at(-1)).toMatchObject({ component: 'transport', state: 'connected' });
     socket.bufferedAmount = 2_000_000;
     push();
@@ -608,7 +614,9 @@ describe('GeminiLiveProvider — reconnect + wedge detection (#16)', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it.each(['connecting', 'reconnecting', 'rotation'] as const)(
+  // A prepared rotation announces nothing, so there is no subscriber call to stop from;
+  // one without a prepared token goes through the reconnecting case.
+  it.each(['connecting', 'reconnecting'] as const)(
     'Stop from a synchronous %s health subscriber cannot create later work',
     async (stage) => {
       vi.useFakeTimers();
@@ -634,10 +642,6 @@ describe('GeminiLiveProvider — reconnect + wedge detection (#16)', () => {
       );
       await provider.start();
       if (stage === 'reconnecting') FakeWebSocket.instances[0]!.close();
-      if (stage === 'rotation') {
-        FakeWebSocket.instances[0]!.emit({ goAway: { timeLeft: '5s' } });
-        await vi.advanceTimersByTimeAsync(1);
-      }
       expect(provider.status).toBe('stopped');
       expect(vi.getTimerCount()).toBe(0);
       expect(FakeWebSocket.instances).toHaveLength(stage === 'connecting' ? 0 : 1);
@@ -1211,7 +1215,7 @@ describe('GeminiLiveProvider — reconnect + wedge detection (#16)', () => {
     },
   );
 
-  it('does not send PCM or fail over while the replacement setup is pending', async () => {
+  it('holds PCM and does not fail over while the replacement setup is pending, then sends it', async () => {
     vi.useFakeTimers();
     vi.stubGlobal(
       'fetch',
@@ -1229,10 +1233,253 @@ describe('GeminiLiveProvider — reconnect + wedge detection (#16)', () => {
     expect(health.some((event) => event.state === 'failed')).toBe(false);
     replacement.emit({ setupComplete: {} });
     capture.port.onmessage?.({ data: new Float32Array(512).buffer } as MessageEvent);
-    expect(replacement.sent).toHaveLength(2);
+    // setup, the frame captured while setup was pending, then the live frame.
+    expect(replacement.sent.map((frame) => Object.keys(JSON.parse(frame))[0])).toEqual([
+      'setup',
+      'realtimeInput',
+      'realtimeInput',
+    ]);
     provider.stop();
     provider.stop();
   });
+
+  it('after a reconnect resends the audio captured since just before the last caption', async () => {
+    // The resend point is measured on the monotonic clock, so that is faked too.
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'],
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.resolve(tokenResponse())),
+    );
+    const { provider } = makeHarness();
+    await provider.start();
+    const old = FakeWebSocket.instances[0]!;
+    const capture = FakeAudioWorkletNode.instances.at(-1)!;
+    const frame = (value: number) =>
+      capture.port.onmessage?.({ data: new Float32Array(512).fill(value).buffer } as MessageEvent);
+    const audioOf = (socket: FakeWebSocket) =>
+      socket.sent
+        .map((raw) => JSON.parse(raw) as { realtimeInput?: { audio: { data: string } } })
+        .filter((message) => message.realtimeInput)
+        .map((message) => message.realtimeInput!.audio.data);
+    // Speech the service answers: frames at 0, 0.9 and 1.8 s, caption at 2.7 s...
+    for (let i = 0; i < 3; i++) {
+      frame(0.1 + i / 100);
+      await vi.advanceTimersByTimeAsync(900);
+    }
+    old.emit({ serverContent: { inputTranscription: { text: 'heard so far' } } });
+    // ...then it goes quiet while audio keeps going out, and the socket drops.
+    await vi.advanceTimersByTimeAsync(2_000);
+    frame(0.2);
+    await vi.advanceTimersByTimeAsync(1_000);
+    frame(0.3);
+    const sentOnOld = audioOf(old);
+    expect(sentOnOld).toHaveLength(5);
+    wsEmitSetup = false;
+    old.close();
+    await vi.advanceTimersByTimeAsync(500);
+    frame(0.4); // said while no link exists
+    await vi.advanceTimersByTimeAsync(2_500);
+    const replacement = FakeWebSocket.instances[1]!;
+    expect(audioOf(replacement)).toEqual([]);
+    replacement.emit({ setupComplete: {} });
+    frame(0.5);
+    const resent = audioOf(replacement);
+    // One frame of overlap from the second before the caption, the two frames the
+    // old link never answered, the one from the gap, then the live one.
+    expect(resent).toHaveLength(5);
+    expect(resent.slice(0, 3)).toEqual(sentOnOld.slice(2));
+    // Audio well before the last caption is not sent twice.
+    expect(resent).not.toContain(sentOnOld[0]);
+    expect(resent).not.toContain(sentOnOld[1]);
+
+    // A caption that arrives during catch-up is about old audio. If the link
+    // drops again right then, the resend starts from the same place as before.
+    replacement.emit({ serverContent: { inputTranscription: { text: ' old words' } } });
+    wsEmitSetup = false;
+    replacement.close();
+    await vi.advanceTimersByTimeAsync(3_000);
+    const third = FakeWebSocket.instances[2]!;
+    third.emit({ setupComplete: {} });
+    frame(0.6);
+    expect(audioOf(third).slice(0, 5)).toEqual(resent);
+    expect(audioOf(third)).toHaveLength(6);
+    provider.stop();
+    provider.stop();
+  });
+
+  it('paces catch-up by what the socket still holds, never below real-time speed', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.resolve(tokenResponse())),
+    );
+    const { provider, health } = makeHarness();
+    await provider.start();
+    const capture = FakeAudioWorkletNode.instances.at(-1)!;
+    const frame = () =>
+      capture.port.onmessage?.({ data: new Float32Array(512).fill(0.1).buffer } as MessageEvent);
+    wsEmitSetup = false;
+    FakeWebSocket.instances[0]!.close();
+    await vi.advanceTimersByTimeAsync(3_000);
+    for (let i = 0; i < 40; i++) frame();
+    const replacement = FakeWebSocket.instances[1]!;
+    replacement.emit({ setupComplete: {} });
+    health.length = 0;
+    // The uplink is slow: plenty is still waiting in the socket.
+    replacement.bufferedAmount = 200_000;
+    frame();
+    frame();
+    expect(replacement.sent).toHaveLength(1 + 2);
+    // Pacing is not a fault and is not reported as one.
+    expect(health.filter((event) => event.state === 'degraded')).toEqual([]);
+    // The socket has drained: the backlog goes out a burst at a time.
+    replacement.bufferedAmount = 0;
+    frame();
+    expect(replacement.sent).toHaveLength(1 + 2 + 16);
+    provider.stop();
+    provider.stop();
+  });
+
+  it('sends what is still queued before the end-of-stream mark on Stop', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.resolve(tokenResponse())),
+    );
+    const { provider } = makeHarness();
+    await provider.start();
+    const capture = FakeAudioWorkletNode.instances.at(-1)!;
+    wsEmitSetup = false;
+    FakeWebSocket.instances[0]!.close();
+    await vi.advanceTimersByTimeAsync(3_000);
+    for (let i = 0; i < 20; i++)
+      capture.port.onmessage?.({ data: new Float32Array(512).fill(0.1).buffer } as MessageEvent);
+    const replacement = FakeWebSocket.instances[1]!;
+    replacement.emit({ setupComplete: {} });
+    provider.stop();
+    const kinds = replacement.sent.map((raw) => {
+      const message = JSON.parse(raw) as { setup?: unknown; realtimeInput?: { audio?: unknown } };
+      return message.setup ? 'setup' : message.realtimeInput?.audio ? 'audio' : 'end';
+    });
+    expect(kinds).toEqual(['setup', ...Array<string>(20).fill('audio'), 'end']);
+    provider.stop();
+  });
+
+  it('the safety-net check keeps the working session when no token can be had', async () => {
+    vi.useFakeTimers();
+    let tokensDown = false;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        tokensDown
+          ? Promise.resolve(new Response('{}', { status: 503 }))
+          : Promise.resolve(tokenResponse()),
+      ),
+    );
+    const { provider, health } = makeHarness(makeActiveMic(true));
+    await provider.start();
+    tokensDown = true;
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(FakeWebSocket.instances[0]!.closeCount).toBe(0);
+    expect(health.some((event) => event.state === 'reconnecting' || event.state === 'failed')).toBe(
+      false,
+    );
+    // The second Stop skips the short wait for last captions.
+    provider.stop();
+    provider.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('an announced rotation is not shown as a reconnect and resends only from the cut-over', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'],
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.resolve(tokenResponse())),
+    );
+    const { provider, health } = makeHarness();
+    await provider.start();
+    const old = FakeWebSocket.instances[0]!;
+    const port = FakeAudioWorkletNode.instances.at(-1)!.port;
+    const frame = () => port.onmessage?.({ data: new Float32Array(512).buffer } as MessageEvent);
+    // Twenty seconds of audio with no caption at all: a quiet stretch.
+    for (let i = 0; i < 20; i++) {
+      frame();
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    old.emit({ goAway: { timeLeft: '5s' } });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    expect(health.some((event) => event.state === 'reconnecting')).toBe(false);
+    const next = FakeWebSocket.instances[1]!;
+    const before = next.sent.length;
+    frame();
+    // The live frame and at most the short overlap, not the whole quiet stretch.
+    expect(next.sent.length - before).toBeLessThanOrEqual(3);
+    provider.stop();
+  });
+
+  it('a noisy room with nobody speaking is not a stuck session', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.resolve(tokenResponse())),
+    );
+    const { provider, health } = makeHarness(makeActiveMic(true));
+    await provider.start();
+    await vi.advanceTimersByTimeAsync(89_000);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(health.some((event) => event.state === 'reconnecting')).toBe(false);
+    // Sound with no pauses could also be speech the level test cannot see, so
+    // the link is checked once after 90 s and then at doubling intervals.
+    await vi.advanceTimersByTimeAsync(211_000);
+    expect(FakeWebSocket.instances).toHaveLength(3);
+    // Each check is a prepared cut-over: nothing is announced, and none of it
+    // is reported as a stall, so it never counts towards failover.
+    expect(health.some((event) => event.state === 'reconnecting')).toBe(false);
+    expect(health.some((event) => event.message?.includes('Wedged'))).toBe(false);
+    expect(health.some((event) => event.recoveryFailure?.kind === 'stalled')).toBe(false);
+    expect(health.some((event) => event.state === 'failed')).toBe(false);
+    provider.stop();
+    provider.stop();
+  });
+
+  it('a caption puts the link check back to its first interval', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.resolve(tokenResponse())),
+    );
+    const { provider } = makeHarness(makeActiveMic(true));
+    await provider.start();
+    await vi.advanceTimersByTimeAsync(95_000);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    FakeWebSocket.instances[1]!.emit({ serverContent: { inputTranscription: { text: 'hello' } } });
+    await vi.advanceTimersByTimeAsync(95_000);
+    expect(FakeWebSocket.instances).toHaveLength(3);
+    provider.stop();
+    provider.stop();
+  });
+
+  it.each(['models/gemini-4-live-translate', 'models/gemini-3.5-live-translate-preview'])(
+    'sets up the translate model the token route names: %s',
+    async (model) => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(() => Promise.resolve(tokenResponse(model))),
+      );
+      const { provider } = makeHarness();
+      await provider.start();
+      expect(provider.status).toBe('running');
+      expect(JSON.parse(FakeWebSocket.instances[0]!.sent[0]!).setup.model).toBe(model);
+      provider.stop();
+      provider.stop();
+    },
+  );
 
   it('GoAway retains audio and captions during token preparation and rotates without waiting for close', async () => {
     vi.useFakeTimers();
